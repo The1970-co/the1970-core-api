@@ -4078,6 +4078,14 @@ export class OrderService implements OnModuleInit {
       throw new BadRequestException("Đơn đã hủy, không thể sửa.");
     }
 
+    const qrIntent = existing.payments.find(p => String(p.transactionRef || "").startsWith("WEB_QR:"));
+    if (qrIntent && ["VN_WEB", "INTL_WEB"].includes(String(existing.salesChannel))) {
+      for (const key of ["totalAmount", "discountAmount", "shippingFee", "finalAmount"] as const) {
+        if (body?.[key] !== undefined && Number(body[key]) !== Number(existing[key]))
+          throw new BadRequestException("Đơn VietQR đã phát hành số tiền thanh toán. Không sửa số tiền; liên hệ khách để xử lý đơn mới hoặc hoàn tiền.");
+      }
+      if (body?.salesChannel !== undefined && body.salesChannel !== existing.salesChannel) throw new BadRequestException("Không đổi kênh đơn VietQR.");
+    }
     const items = Array.isArray(body.items) ? body.items : null;
 
     const updated = await this.prisma.$transaction(async (tx) => {
@@ -4576,6 +4584,12 @@ export class OrderService implements OnModuleInit {
 
         const currentStatus = order.status;
         const nextStatus = status;
+        if ((nextStatus === OrderStatus.SHIPPED || nextStatus === OrderStatus.COMPLETED) && ["VN_WEB", "INTL_WEB"].includes(String(order.salesChannel))) {
+          const qr = await tx.payment.findFirst({ where: { orderId, transactionRef: { startsWith: "WEB_QR:" } } });
+          if (qr && (qr.status !== PaymentStatus.PAID || order.paymentStatus !== PaymentStatus.PAID || Number(qr.amount) !== Number(order.finalAmount))) {
+            throw new BadRequestException("Đơn VietQR chưa được xác nhận đủ tiền. Không thể giao hàng.");
+          }
+        }
 
         if (nextStatus === OrderStatus.CANCELLED && currentStatus !== OrderStatus.CANCELLED) {
           // Không cho phép hủy nội bộ sau xuất kho: giữ nguyên sổ kho, COD và vận đơn.
@@ -4653,7 +4667,31 @@ export class OrderService implements OnModuleInit {
 
     this.assertOrderActionPermission(user, "orders.pay", existing.branchId || null);
 
-    const updated = await this.prisma.order.update({
+    const updated = await this.prisma.$transaction(async tx => {
+      // Serialize repeated confirmation clicks; record cash exactly once.
+      await tx.$queryRaw`SELECT "id" FROM "Order" WHERE "id" = ${orderId} FOR UPDATE`;
+      const live = await tx.order.findUnique({ where: { id: orderId }, include: { payments: true, shipment: true } });
+      if (!live) throw new BadRequestException("Không tìm thấy đơn hàng");
+      this.assertOrderActionPermission(user, "orders.pay", live.branchId || null);
+      const intents = live.payments.filter(p => String(p.transactionRef || "").startsWith("WEB_QR:"));
+      if (intents.length && ["VN_WEB", "INTL_WEB"].includes(String(live.salesChannel))) {
+        if (intents.length !== 1) throw new BadRequestException("Đơn có nhiều yêu cầu VietQR; cần kiểm tra thủ công.");
+        const intent = intents[0];
+        if (paymentStatus !== PaymentStatus.PAID) {
+          if (paymentStatus !== live.paymentStatus) throw new BadRequestException("Không đổi trạng thái VietQR thủ công. Dùng quy trình hoàn tiền nếu cần.");
+        } else {
+          const expected = Number(String(intent.transactionRef).split(":")[1]);
+          if (live.status === OrderStatus.CANCELLED || !Number.isSafeInteger(expected) || expected <= 0 || expected !== Number(live.finalAmount) || !intent.paymentSourceId || live.payments.length !== 1 || Number(live.shipment?.codAmount || 0) > 0) {
+            throw new BadRequestException("Số tiền, nguồn tiền hoặc vận đơn VietQR không khớp. Cần kiểm tra trước khi xác nhận.");
+          }
+          if (intent.status === PaymentStatus.UNPAID && Number(intent.amount) === 0) {
+            await tx.payment.update({ where: { id: intent.id }, data: { amount: new Prisma.Decimal(expected), status: PaymentStatus.PAID, paidAt: new Date() } });
+          } else if (intent.status !== PaymentStatus.PAID || Number(intent.amount) !== expected) {
+            throw new BadRequestException("Giao dịch VietQR đã thay đổi; cần kiểm tra thủ công.");
+          }
+        }
+      }
+      return tx.order.update({
       where: { id: orderId },
       data: {
         paymentStatus,
@@ -4674,6 +4712,7 @@ export class OrderService implements OnModuleInit {
           },
         },
       },
+      });
     });
 
     return this.mapOrderResponse(updated);
@@ -4708,6 +4747,10 @@ export class OrderService implements OnModuleInit {
       );
     }
 
+    const qr = order.payments.find(p => String(p.transactionRef || "").startsWith("WEB_QR:"));
+    if (qr && ["VN_WEB", "INTL_WEB"].includes(String(order.salesChannel)) && (qr.status !== PaymentStatus.PAID || order.paymentStatus !== PaymentStatus.PAID || Number(qr.amount) !== Number(order.finalAmount))) {
+      throw new BadRequestException("Đơn VietQR chưa được xác nhận đủ tiền.");
+    }
     const shippingFee = Number(body?.shippingFee || 30000);
     const trackingCode = `SHIP-${Date.now()}`;
 
@@ -4735,7 +4778,7 @@ export class OrderService implements OnModuleInit {
       data: {
         status: OrderStatus.SHIPPED,
         fulfillmentStatus: FulfillmentStatus.FULFILLED,
-        shippingFee: new Prisma.Decimal(shippingFee),
+        shippingFee: qr ? order.shippingFee : new Prisma.Decimal(shippingFee),
         note: body?.note
           ? `${order.note ? order.note + " | " : ""}Ghi chú giao hàng: ${body.note}`
           : order.note,

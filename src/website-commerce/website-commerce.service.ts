@@ -4,6 +4,35 @@ import { WebsiteSettingsService } from "../website-settings/website-settings.ser
 
 import { ShipmentService } from "../shipment/shipment.service";
 
+const VIETQR_BANK_BIN_FALLBACK: Record<string, string> = {
+  agribank: "970405",
+  vba: "970405",
+  vietcombank: "970436",
+  vcb: "970436",
+  vietinbank: "970415",
+  icb: "970415",
+  bidv: "970418",
+  mb: "970422",
+  mbbank: "970422",
+  techcombank: "970407",
+  tcb: "970407",
+  acb: "970416",
+  vpbank: "970432",
+  vpb: "970432",
+  tpbank: "970423",
+  tpb: "970423",
+  sacombank: "970403",
+  stb: "970403",
+  hdbank: "970437",
+  hdb: "970437",
+  vib: "970441",
+  shb: "970443",
+  msb: "970426",
+  ocb: "970448",
+  lpbank: "970449",
+  lpb: "970449",
+};
+
 type AddressOption = { id: string; name: string };
 type CheckoutItem = { variantId: string; qty: number };
 
@@ -201,12 +230,18 @@ export class WebsiteCommerceService {
   }
 
   async createOrder(body: any) {
-    const market = String(body?.market || "VN").toUpperCase();
+    const market = String(body?.market || "VN").trim().toUpperCase();
+    if (!["VN", "INTERNATIONAL"].includes(market)) throw new BadRequestException("Thị trường không hợp lệ.");
     const cfg = await this.settings.get(market);
     if (!cfg.cartEnabled || !cfg.checkoutEnabled) {
       throw new BadRequestException("Checkout website đang tắt.");
     }
 
+    const paymentMethod = String(body?.paymentMethod || "COD").trim().toUpperCase();
+    if (!["COD", "VIETQR"].includes(paymentMethod)) throw new BadRequestException("Phương thức thanh toán không hợp lệ.");
+    const payment = await this.settings.getPaymentOptions(market);
+    if (paymentMethod === "COD" && !payment.codEnabled) throw new BadRequestException("Thanh toán COD đang tắt.");
+    if (paymentMethod === "VIETQR" && (!payment.qrEnabled || !payment.account || !payment.source)) throw new BadRequestException("Chuyển khoản VietQR chưa được bật hoặc tài khoản không còn hợp lệ.");
     const phone = String(body?.phone || "").trim();
     const fullName = String(body?.fullName || "").trim();
     const addressLine1 = String(body?.addressLine1 || "").trim();
@@ -223,6 +258,7 @@ export class WebsiteCommerceService {
     const discountAmount = Math.round((subtotal * discountPercent) / 100);
     const finalAmount = Math.max(0, subtotal - discountAmount);
 
+    if (paymentMethod === "VIETQR" && (!Number.isSafeInteger(finalAmount) || finalAmount <= 0)) throw new BadRequestException("Số tiền VietQR không hợp lệ. Vui lòng liên hệ shop.");
     const customer =
       (status.customer &&
         (await this.prisma.customer.findUnique({ where: { id: status.customer.id } }))) ||
@@ -239,6 +275,16 @@ export class WebsiteCommerceService {
       .slice(2, 6)
       .toUpperCase()}`;
 
+    const account = paymentMethod === "VIETQR" ? payment.account : null;
+    const source = paymentMethod === "VIETQR" ? payment.source : null;
+    const transferNote = orderCode.replace(/[^A-Z0-9 ]/g, " ").slice(0, 25);
+    const bankAlias = account ? String(account.bankCode).trim() : "";
+    const bankId = VIETQR_BANK_BIN_FALLBACK[bankAlias.toLowerCase()] || bankAlias;
+    const transfer = account && source ? {
+      bankName: account.bankName || account.bankCode, accountNumber: account.accountNumber, accountName: account.accountName,
+      amount: finalAmount, transferNote,
+      qrUrl: `https://img.vietqr.io/image/${encodeURIComponent(bankId)}-${encodeURIComponent(account.accountNumber)}-qr_only.png?amount=${finalAmount}&addInfo=${encodeURIComponent(transferNote)}`,
+    } : null;
     const order = await this.prisma.order.create({
       data: {
         orderCode,
@@ -256,7 +302,14 @@ export class WebsiteCommerceService {
         fulfillmentStatus: "UNFULFILLED",
         status: "NEW",
         source: "WEBSITE",
-        note: String(body?.note || "").trim() || null,
+        note: [transfer ? `Thanh toán VietQR trước khi giao · ${transfer.transferNote} · ${transfer.amount} VND · ${transfer.bankName} ${transfer.accountNumber}` : null, String(body?.note || "").trim()].filter(Boolean).join(" | ") || null,
+        // A pending intent carries zero received money; older reports sum payment amounts.
+        // The expected amount and order code are server-generated and kept in transactionRef.
+        ...(transfer && source ? { payments: { create: {
+          method: source.name, paymentSourceId: source.id, amount: 0, status: "UNPAID" as const,
+          transactionRef: `WEB_QR:${finalAmount}:${orderCode}`,
+          note: `VietQR ${transfer.transferNote} · Cần thu ${finalAmount} VND · ${transfer.bankName} ${transfer.accountNumber} · ${transfer.accountName}`,
+        } } } : {}),
         shippingRecipientName: fullName,
         shippingPhone: phone,
         shippingEmail: String(body?.email || "").trim() || null,
@@ -291,6 +344,8 @@ export class WebsiteCommerceService {
       discountPercent,
       discountAmount,
       finalAmount,
+      paymentMethod,
+      transfer,
       messengerUrl: cfg.messengerEnabled ? cfg.messengerUrl : null,
       zaloUrl: cfg.zaloEnabled ? cfg.zaloUrl : null,
     };

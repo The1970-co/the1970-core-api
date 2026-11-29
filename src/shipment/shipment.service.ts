@@ -2704,6 +2704,16 @@ export class ShipmentService implements OnModuleInit, OnModuleDestroy {
     });
   }
 
+  private async requirePaidWebsiteQr(order: any, db: any = this.prisma): Promise<boolean> {
+    if (!["VN_WEB", "INTL_WEB"].includes(String(order.salesChannel))) return false;
+    const qr = await db.payment.findFirst({ where: { orderId: order.id, transactionRef: { startsWith: "WEB_QR:" } } });
+    if (!qr) return false;
+    if (order.status === "CANCELLED" || qr.status !== "PAID" || order.paymentStatus !== "PAID" || Number(qr.amount) !== Number(order.finalAmount)) {
+      throw new BadRequestException("Đơn VietQR chưa được xác nhận đủ tiền. Không thể tạo vận đơn.");
+    }
+    return true;
+  }
+
   async createGhnShipment(orderId: string, dto: CreateGhnShipmentDto, user?: any) {
     return this.prisma.$transaction(async (tx) => {
       const order = await tx.order.findUnique({
@@ -2714,6 +2724,8 @@ export class ShipmentService implements OnModuleInit, OnModuleDestroy {
       if (!order) {
         throw new BadRequestException("Không tìm thấy order");
       }
+
+      const prepaidWebsiteQr = await this.requirePaidWebsiteQr(order, tx);
 
       const existingShipment = await tx.shipment.findFirst({
         where: { orderId },
@@ -2765,7 +2777,7 @@ export class ShipmentService implements OnModuleInit, OnModuleDestroy {
         0,
         Math.round(Number(dto.codAmount || 0))
       );
-      const codAmount = Math.min(requestedCodAmount, remainingCodAmount);
+      const codAmount = prepaidWebsiteQr ? 0 : Math.min(requestedCodAmount, remainingCodAmount);
       const requestedCodFailedAmount = Math.max(
         0,
         Math.round(
@@ -2928,6 +2940,8 @@ export class ShipmentService implements OnModuleInit, OnModuleDestroy {
       throw new BadRequestException("Không tìm thấy order");
     }
 
+    const prepaidWebsiteQr = await this.requirePaidWebsiteQr(order);
+
     if (order.shipment?.trackingCode) {
       throw new BadRequestException("Đơn đã có vận đơn GHN rồi");
     }
@@ -3008,7 +3022,7 @@ export class ShipmentService implements OnModuleInit, OnModuleDestroy {
       toDistrictId,
       toWardCode,
       codAmount:
-        order.paymentStatus === "PAID" || order.paymentStatus === "REFUNDED"
+        prepaidWebsiteQr || order.paymentStatus === "PAID" || order.paymentStatus === "REFUNDED"
           ? 0
           : remainingCodAmount,
       insuranceValue: Number(order.finalAmount || 0),
@@ -4998,6 +5012,8 @@ export class ShipmentService implements OnModuleInit, OnModuleDestroy {
         throw new BadRequestException("Không tìm thấy order");
       }
 
+      const prepaidWebsiteQr = await this.requirePaidWebsiteQr(order, tx);
+
       const existingShipment = await tx.shipment.findFirst({
         where: { orderId },
       });
@@ -5039,7 +5055,7 @@ export class ShipmentService implements OnModuleInit, OnModuleDestroy {
         "VCN"
       );
 
-      const codAmount = Math.max(0, Math.round(Number(dto?.codAmount || 0)));
+      const codAmount = prepaidWebsiteQr ? 0 : Math.max(0, Math.round(Number(dto?.codAmount || 0)));
       const orderAny = order as any;
       const weight = Math.max(1, Number(dto?.weight || orderAny.shippingWeight || 200));
       const length = Math.max(1, Number(dto?.length || orderAny.shippingLength || 10));
@@ -5890,6 +5906,8 @@ export class ShipmentService implements OnModuleInit, OnModuleDestroy {
         throw new BadRequestException("Không tìm thấy order");
       }
 
+      const prepaidWebsiteQr = await this.requirePaidWebsiteQr(order, tx);
+
       const existingShipment = await tx.shipment.findFirst({
         where: { orderId },
       });
@@ -5922,7 +5940,7 @@ export class ShipmentService implements OnModuleInit, OnModuleDestroy {
         throw new BadRequestException("Thiếu thông tin người nhận AhaMove");
       }
 
-      const codAmount = Math.max(0, Math.round(Number(dto?.codAmount || 0)));
+      const codAmount = prepaidWebsiteQr ? 0 : Math.max(0, Math.round(Number(dto?.codAmount || 0)));
       const itemValue = Math.max(
         0,
         Math.round(Number(dto?.itemValue || dto?.insuranceValue || dto?.productPrice || order.finalAmount || 0)),
@@ -7083,7 +7101,9 @@ export class ShipmentService implements OnModuleInit, OnModuleDestroy {
   }
 
   async createSpxShipment(orderId: string, dto: any, user?: any) {
-    return this.spxService.createSpxShipment(orderId, dto, user);
+    const order = await this.prisma.order.findUnique({ where: { id: orderId } });
+    const prepaid = order ? await this.requirePaidWebsiteQr(order) : false;
+    return this.spxService.createSpxShipment(orderId, prepaid ? { ...dto, codAmount: 0 } : dto, user);
   }
 
   async trackSpxByShipmentId(id: string) {
