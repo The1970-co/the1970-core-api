@@ -135,12 +135,25 @@ export class WebsiteCommerceService {
     };
   }
 
+  // Website orders are fulfilled by the Quốc Oai warehouse, not the
+  // customer's browser or an optional website settings value.
+  private async getWebsiteBranchId(): Promise<string> {
+    const branch = await this.prisma.branch.findUnique({
+      where: { id: "QO" },
+      select: { id: true, isActive: true },
+    });
+    if (!branch?.isActive) {
+      throw new ServiceUnavailableException("Kho Quốc Oai (QO) chưa hoạt động. Vui lòng liên hệ THE 1970.");
+    }
+    return branch.id;
+  }
+
   private async priceItems(items: CheckoutItem[]) {
     if (!Array.isArray(items) || !items.length) {
       throw new BadRequestException("Giỏ hàng đang trống.");
     }
 
-    const ids = [...new Set(items.map((x) => String(x.variantId || "")).filter(Boolean))];
+    const ids = [...new Set(items.map((x) => String(x?.variantId || "")).filter(Boolean))];
     const variants = await this.prisma.productVariant.findMany({
       where: { id: { in: ids }, status: "ACTIVE" },
       include: {
@@ -150,6 +163,17 @@ export class WebsiteCommerceService {
     });
 
     const byId = new Map(variants.map((x) => [x.id, x]));
+    const requestedQty = new Map<string, number>();
+    for (const item of items) {
+      const qty = Number(item?.qty);
+      const id = String(item?.variantId || "");
+      if (!id || !Number.isSafeInteger(qty) || qty < 1) {
+        throw new BadRequestException("Số lượng sản phẩm không hợp lệ.");
+      }
+      const total = (requestedQty.get(id) || 0) + qty;
+      if (!Number.isSafeInteger(total)) throw new BadRequestException("Số lượng sản phẩm không hợp lệ.");
+      requestedQty.set(id, total);
+    }
     return items.map((item) => {
       const variant = byId.get(String(item.variantId || ""));
       const qty = Math.max(1, Math.floor(Number(item.qty || 1)));
@@ -160,9 +184,9 @@ export class WebsiteCommerceService {
           sum + Math.max(0, Number(x.availableQty || 0) - Number(x.reservedQty || 0)),
         0,
       );
-      if (available < qty) {
+      if (available < (requestedQty.get(String(item.variantId)) || qty)) {
         throw new BadRequestException(
-          `${variant.product.name} ${variant.color || ""} ${variant.size || ""} không đủ tồn.`,
+          `${variant.product.name} ${variant.color || ""} ${variant.size || ""} không đủ tồn trên toàn hệ thống.`,
         );
       }
 
@@ -191,6 +215,7 @@ export class WebsiteCommerceService {
     }
 
     const address = market === "VN" ? await this.validateShippingAddress(body) : null;
+    const branchId = await this.getWebsiteBranchId();
     const priced = await this.priceItems(body?.items || []);
     const status = await this.customerStatus(phone, market);
     const subtotal = priced.reduce((sum, x) => sum + x.lineTotal, 0);
@@ -221,7 +246,7 @@ export class WebsiteCommerceService {
         customerId: customer.id,
         customerName: fullName,
         customerPhone: phone,
-        branchId: cfg.defaultBranchId || null,
+        branchId,
         currency: market === "INTERNATIONAL" ? "USD" : "VND",
         totalAmount: subtotal,
         discountAmount,
