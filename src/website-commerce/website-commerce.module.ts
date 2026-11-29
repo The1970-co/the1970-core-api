@@ -1,11 +1,12 @@
 import { Module } from "@nestjs/common";
 import { PrismaModule } from "../prisma/prisma.module";
 import { WebsiteSettingsModule } from "../website-settings/website-settings.module";
+import { ShipmentModule } from "../shipment/shipment.module";
 import { WebsiteCommerceController } from "./website-commerce.controller";
 import { WebsiteCommerceService } from "./website-commerce.service";
 
 @Module({
-  imports: [PrismaModule, WebsiteSettingsModule],
+  imports: [PrismaModule, WebsiteSettingsModule, ShipmentModule],
   controllers: [WebsiteCommerceController],
   providers: [WebsiteCommerceService],
 })
