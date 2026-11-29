@@ -1798,6 +1798,7 @@ export class OrderService implements OnModuleInit {
     for(const p of payments){const source=sourceMap.get(p.paymentSourceId);if(!source||!source.isActive||source.branchId&&source.branchId!==branchId||String(source.type).toUpperCase()==="COD")throw new BadRequestException("Nguồn tiền không hợp lệ cho POS payOS.");}
     const source=sourceMap.get(row.paymentSourceId)!;
     if(!posPayosSourceAllowed(source))throw new BadRequestException("Nguồn tiền chưa được phép dùng payOS.");
+    if(payments.filter((p:any)=>posPayosSourceAllowed(sourceMap.get(p.paymentSourceId))).length!==1)throw new BadRequestException("Mỗi đơn POS chỉ dùng một khoản QR payOS. Hãy gộp các khoản chuyển khoản payOS.");
     // Only use the account selected by staff in the existing POS configuration.
     const accounts=await this.getPosBankAccounts();
     const account=accounts.find(a=>String(a.id)===String(input.qrAccountId||"")&&a.isActive);
@@ -2174,6 +2175,12 @@ export class OrderService implements OnModuleInit {
               `Nguồn tiền không tồn tại: ${payment.paymentSourceId}`
             );
           }
+        }
+
+        // For configured POS transfers, legacy /orders cannot claim money received.
+        // Only the server-verified POS payOS finalization may create that payment.
+        if (isPosSale && posPayosEnabled() && !posPayosRecord && cleanedPayments.some((p:any)=>posPayosSourceAllowed(paymentSourceMap.get(String(p.paymentSourceId))))) {
+          throw new BadRequestException("Nguồn tiền POS này dùng payOS. Hãy in QR payOS và chờ xác nhận nhận tiền trước khi hoàn tất đơn.");
         }
 
         // Backend là nguồn sự thật cuối cùng cho số tiền phải thu.
