@@ -109,6 +109,30 @@ export class WebsiteCatalogService {
     );
   }
 
+  private normalizeSpin360(value: unknown): Prisma.InputJsonObject {
+    if (value == null) return {};
+    if (typeof value !== "object" || Array.isArray(value)) throw new BadRequestException("Cấu hình 360° không hợp lệ.");
+    const data = value as Record<string, unknown>;
+    const urls = data.frameUrls;
+    if (urls === undefined && Object.keys(data).length === 0) return {};
+    if (!Array.isArray(urls) || urls.length > 72) throw new BadRequestException("Tối đa 72 góc quay.");
+    if (!urls.length) return {};
+    const frameUrls = urls.map((url: unknown) => {
+      if (typeof url !== "string" || url.length > 2048) throw new BadRequestException("URL ảnh 360° không hợp lệ.");
+      try {
+        const parsed = new URL(url);
+        if (parsed.protocol !== "https:" || parsed.hostname !== "res.cloudinary.com" || parsed.username || parsed.password || !parsed.pathname.includes("/image/upload/")) throw new Error();
+        return parsed.href;
+      } catch { throw new BadRequestException("Ảnh 360° phải được upload lên Cloudinary."); }
+    });
+    if (new Set(frameUrls).size !== frameUrls.length) throw new BadRequestException("Ảnh 360° bị trùng URL.");
+    if (frameUrls.length < 2) throw new BadRequestException("Cần ít nhất 2 góc quay.");
+    const duration = Number(data.durationMs ?? 8000);
+    return { frameUrls, enabled: data.enabled !== false, autoplay: data.autoplay !== false,
+      manual: data.manual !== false, autoZoom: data.autoZoom === true,
+      durationMs: Number.isFinite(duration) ? Math.max(3000, Math.min(20000, Math.round(duration))) : 8000 };
+  }
+
   private normalizeImages(value: unknown) {
     if (!Array.isArray(value)) return [];
     return value
@@ -211,6 +235,7 @@ export class WebsiteCatalogService {
         shortDescriptionEn: this.nullable(body?.shortDescriptionEn),
         descriptionVi: this.nullable(body?.descriptionVi),
         descriptionEn: this.nullable(body?.descriptionEn),
+        spin360: this.normalizeSpin360(body?.spin360),
         coverImageUrl: this.nullable(body?.coverImageUrl) || images[0]?.url || null,
         seoTitleVi: this.nullable(body?.seoTitleVi),
         seoTitleEn: this.nullable(body?.seoTitleEn),
@@ -287,6 +312,7 @@ export class WebsiteCatalogService {
             body?.descriptionEn === undefined
               ? current.descriptionEn
               : this.nullable(body.descriptionEn),
+          ...(body?.spin360 !== undefined ? { spin360: this.normalizeSpin360(body.spin360) } : colorKey !== current.colorKey ? { spin360: {} } : {}),
           coverImageUrl:
             body?.coverImageUrl === undefined
               ? current.coverImageUrl
@@ -375,6 +401,7 @@ export class WebsiteCatalogService {
             ? row.shortDescriptionEn || row.shortDescriptionVi
             : row.shortDescriptionVi,
         imageUrl: row.coverImageUrl || row.images[0]?.url || row.product.imageUrl,
+        spin360: (row.spin360 as {enabled?: boolean; frameUrls?: string[]} | null)?.enabled === true && ((row.spin360 as {frameUrls?: string[]})?.frameUrls?.length || 0) >= 2 ? row.spin360 : null,
         images: row.images.map((x) => ({ url: x.url, altVi: x.altVi, altEn: x.altEn })),
         category: row.product.categoryRel?.name || row.product.category || null,
         websiteCategorySlugs: Array.isArray(row.websiteCategorySlugs)

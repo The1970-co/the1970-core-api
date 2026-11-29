@@ -82,7 +82,7 @@ export class ProductController {
   }
 
   @Get("category-options")
-  @RequirePermissions("products.view")
+  @RequireAnyPermissions("products.view", "website.view")
   getProductCategoryOptions() {
     return this.productService.getProductCategoryOptions();
   }
