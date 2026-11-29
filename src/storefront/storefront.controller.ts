@@ -15,6 +15,14 @@ export class StorefrontController {
 
   @Post("auth/register") register(@Body() body: any, @Req() req: Request) { return this.service.register(body, this.meta(req)); }
   @Post("auth/login") login(@Body() body: any, @Req() req: Request) { return this.service.login(body, this.meta(req)); }
+  @Post("auth/otp") otp(@Body() body:any) { return this.service.requestOtp(body); }
+  @Post("auth/reset-password") reset(@Body() body:any) { return this.service.resetPassword(body); }
+  @UseGuards(CustomerJwtGuard)
+  @Post("auth/change-password") change(@Body() body:any,@Req() req:any) { return this.service.changePassword(req.customer.accountId,body); }
+  @UseGuards(CustomerJwtGuard)
+  @Post("auth/verify-phone/request") verifyRequest(@Req() req:any) { return this.service.requestOtp({purpose:"VERIFY"},req.customer.phone); }
+  @UseGuards(CustomerJwtGuard)
+  @Post("auth/verify-phone") verify(@Body() body:any,@Req() req:any) { return this.service.verifyPhone(req.customer.accountId,req.customer.phone,body?.otp); }
   @Post("auth/refresh") refresh(@Body() body: any) { return this.service.refresh(String(body?.refreshToken || "")); }
   @Post("auth/logout") logout(@Body() body: any) { return this.service.logout(String(body?.refreshToken || "")); }
 

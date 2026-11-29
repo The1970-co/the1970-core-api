@@ -1,4 +1,5 @@
-import { Body, Controller, Get, Header, Post, Query } from "@nestjs/common";
+import { Body, Controller, Get, Header, Post, Query, Req, UseGuards } from "@nestjs/common";
+import { CustomerJwtGuard } from "../storefront/customer-jwt.guard";
 import { WebsiteCommerceService } from "./website-commerce.service";
 
 @Controller("storefront/commerce")
@@ -21,6 +22,10 @@ export class WebsiteCommerceController {
   wards(@Query("provinceId") provinceId: string, @Query("districtId") districtId: string) {
     return this.service.addressWards(provinceId, districtId);
   }
+
+  @UseGuards(CustomerJwtGuard)
+  @Post("orders/account")
+  createAccountOrder(@Body() body:any,@Req() req:any) { return this.service.createOrder(body,req.customer.customerId); }
 
   @Post("orders")
   createOrder(@Body() body: any) {

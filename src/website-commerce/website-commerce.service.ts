@@ -229,7 +229,7 @@ export class WebsiteCommerceService {
     });
   }
 
-  async createOrder(body: any) {
+  async createOrder(body: any, accountCustomerId?: string) {
     const market = String(body?.market || "VN").trim().toUpperCase();
     if (!["VN", "INTERNATIONAL"].includes(market)) throw new BadRequestException("Thị trường không hợp lệ.");
     const cfg = await this.settings.get(market);
@@ -259,7 +259,7 @@ export class WebsiteCommerceService {
     const finalAmount = Math.max(0, subtotal - discountAmount);
 
     if (paymentMethod === "VIETQR" && (!Number.isSafeInteger(finalAmount) || finalAmount <= 0)) throw new BadRequestException("Số tiền VietQR không hợp lệ. Vui lòng liên hệ shop.");
-    const customer =
+    const customer = accountCustomerId ? await this.prisma.customer.findUniqueOrThrow({where:{id:accountCustomerId}}) :
       (status.customer &&
         (await this.prisma.customer.findUnique({ where: { id: status.customer.id } }))) ||
       (await this.prisma.customer.create({
@@ -301,7 +301,7 @@ export class WebsiteCommerceService {
         paymentStatus: "UNPAID",
         fulfillmentStatus: "UNFULFILLED",
         status: "NEW",
-        source: "WEBSITE",
+        source: accountCustomerId ? "WEBSITE_ACCOUNT" : "WEBSITE",
         note: [transfer ? `Thanh toán VietQR trước khi giao · ${transfer.transferNote} · ${transfer.amount} VND · ${transfer.bankName} ${transfer.accountNumber}` : null, String(body?.note || "").trim()].filter(Boolean).join(" | ") || null,
         // A pending intent carries zero received money; older reports sum payment amounts.
         // The expected amount and order code are server-generated and kept in transactionRef.

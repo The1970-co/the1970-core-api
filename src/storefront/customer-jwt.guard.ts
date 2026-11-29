@@ -14,7 +14,9 @@ export class CustomerJwtGuard implements CanActivate {
     const token = authorization.slice(7).trim();
     let payload: any;
     try {
-      payload = jwt.verify(token, process.env.CUSTOMER_JWT_SECRET || process.env.JWT_SECRET || "dev-customer-secret");
+      const secret=process.env.CUSTOMER_JWT_SECRET || process.env.JWT_SECRET || (process.env.NODE_ENV === "production" ? "" : "dev-customer-secret");
+      if(!secret)throw new Error("Missing customer JWT secret");
+      payload = jwt.verify(token, secret);
     } catch {
       throw new UnauthorizedException("Invalid customer token");
     }
@@ -31,7 +33,7 @@ export class CustomerJwtGuard implements CanActivate {
     if (!session || session.revokedAt || session.expiresAt <= new Date()) {
       throw new UnauthorizedException("Customer session expired");
     }
-    if (!session.account?.isActive || Number(payload.sv || 0) !== Number(session.account.sessionVersion || 1)) {
+    if (!session.account?.isActive || payload.sub !== session.accountId || payload.customerId !== session.account.customerId || session.sessionVersion !== session.account.sessionVersion || Number(payload.sv || 0) !== Number(session.account.sessionVersion || 1)) {
       throw new UnauthorizedException("Customer account inactive");
     }
 

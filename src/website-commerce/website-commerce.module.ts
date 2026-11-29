@@ -1,3 +1,4 @@
+import { CustomerJwtGuard } from "../storefront/customer-jwt.guard";
 import { Module } from "@nestjs/common";
 import { PrismaModule } from "../prisma/prisma.module";
 import { WebsiteSettingsModule } from "../website-settings/website-settings.module";
@@ -8,6 +9,6 @@ import { WebsiteCommerceService } from "./website-commerce.service";
 @Module({
   imports: [PrismaModule, WebsiteSettingsModule, ShipmentModule],
   controllers: [WebsiteCommerceController],
-  providers: [WebsiteCommerceService],
+  providers: [WebsiteCommerceService, CustomerJwtGuard],
 })
 export class WebsiteCommerceModule {}
