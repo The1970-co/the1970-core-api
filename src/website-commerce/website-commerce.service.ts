@@ -2,6 +2,7 @@ import { BadRequestException, Injectable, ServiceUnavailableException } from "@n
 import { PrismaService } from "../prisma/prisma.service";
 import { WebsiteSettingsService } from "../website-settings/website-settings.service";
 
+import { PayosService } from "./payos.service";
 import { ShipmentService } from "../shipment/shipment.service";
 
 const VIETQR_BANK_BIN_FALLBACK: Record<string, string> = {
@@ -42,6 +43,7 @@ export class WebsiteCommerceService {
     private readonly prisma: PrismaService,
     private readonly settings: WebsiteSettingsService,
     private readonly shipment: ShipmentService,
+    private readonly payos: PayosService,
   ) {}
 
   // Only valid parent IDs can reach GHN. Shared in-flight requests and TTL
@@ -259,6 +261,7 @@ export class WebsiteCommerceService {
     const finalAmount = Math.max(0, subtotal - discountAmount);
 
     if (paymentMethod === "VIETQR" && (!Number.isSafeInteger(finalAmount) || finalAmount <= 0)) throw new BadRequestException("Số tiền VietQR không hợp lệ. Vui lòng liên hệ shop.");
+    const payosIntent = paymentMethod === "VIETQR" && market === "VN" && this.payos.enabled ? this.payos.prepare() : null;
     const customer = accountCustomerId ? await this.prisma.customer.findUniqueOrThrow({where:{id:accountCustomerId}}) :
       (status.customer &&
         (await this.prisma.customer.findUnique({ where: { id: status.customer.id } }))) ||
@@ -280,12 +283,13 @@ export class WebsiteCommerceService {
     const transferNote = orderCode.replace(/[^A-Z0-9 ]/g, " ").slice(0, 25);
     const bankAlias = account ? String(account.bankCode).trim() : "";
     const bankId = VIETQR_BANK_BIN_FALLBACK[bankAlias.toLowerCase()] || bankAlias;
-    const transfer = account && source ? {
+    const transfer = account && source && !payosIntent ? {
       bankName: account.bankName || account.bankCode, accountNumber: account.accountNumber, accountName: account.accountName,
       amount: finalAmount, transferNote,
       qrUrl: `https://img.vietqr.io/image/${encodeURIComponent(bankId)}-${encodeURIComponent(account.accountNumber)}-qr_only.png?amount=${finalAmount}&addInfo=${encodeURIComponent(transferNote)}`,
     } : null;
-    const order = await this.prisma.order.create({
+    const order = await this.prisma.$transaction(async tx => {
+      const created = await tx.order.create({
       data: {
         orderCode,
         salesChannel: market === "INTERNATIONAL" ? "INTL_WEB" : "VN_WEB",
@@ -302,13 +306,13 @@ export class WebsiteCommerceService {
         fulfillmentStatus: "UNFULFILLED",
         status: "NEW",
         source: accountCustomerId ? "WEBSITE_ACCOUNT" : "WEBSITE",
-        note: [transfer ? `Thanh toán VietQR trước khi giao · ${transfer.transferNote} · ${transfer.amount} VND · ${transfer.bankName} ${transfer.accountNumber}` : null, String(body?.note || "").trim()].filter(Boolean).join(" | ") || null,
+        note: [payosIntent ? `Thanh toán payOS · ${payosIntent.code} · ${finalAmount} VND` : null, transfer ? `Thanh toán VietQR trước khi giao · ${transfer.transferNote} · ${transfer.amount} VND · ${transfer.bankName} ${transfer.accountNumber}` : null, String(body?.note || "").trim()].filter(Boolean).join(" | ") || null,
         // A pending intent carries zero received money; older reports sum payment amounts.
         // The expected amount and order code are server-generated and kept in transactionRef.
-        ...(transfer && source ? { payments: { create: {
+        ...((transfer || payosIntent) && source ? { payments: { create: {
           method: source.name, paymentSourceId: source.id, amount: 0, status: "UNPAID" as const,
-          transactionRef: `WEB_QR:${finalAmount}:${orderCode}`,
-          note: `VietQR ${transfer.transferNote} · Cần thu ${finalAmount} VND · ${transfer.bankName} ${transfer.accountNumber} · ${transfer.accountName}`,
+          transactionRef: `WEB_QR:${finalAmount}:${orderCode}${payosIntent ? `:PAYOS:${payosIntent.code}` : ""}`,
+          note: payosIntent ? `payOS ${payosIntent.code} · Cần thu ${finalAmount} VND` : `VietQR ${transfer!.transferNote} · Cần thu ${finalAmount} VND · ${transfer!.bankName} ${transfer!.accountNumber} · ${transfer!.accountName}`,
         } } } : {}),
         shippingRecipientName: fullName,
         shippingPhone: phone,
@@ -335,7 +339,12 @@ export class WebsiteCommerceService {
         },
       },
       include: { items: true },
+      });
+      if (payosIntent && source) await this.payos.persist(tx, payosIntent, created.id, finalAmount, source.id);
+      return created;
     });
+    // The order is already committed. Keep its receipt even when the provider is unavailable.
+    const payosStatus = payosIntent ? await this.payos.initial(payosIntent.code).catch(() => ({state:"LINK_UNAVAILABLE", amount:finalAmount, amountPaid:0, transfer:null, checkoutUrl:null})) : null;
 
     return {
       id: order.id,
@@ -345,7 +354,8 @@ export class WebsiteCommerceService {
       discountAmount,
       finalAmount,
       paymentMethod,
-      transfer,
+      transfer: payosIntent ? payosStatus?.transfer || null : transfer,
+      ...(payosIntent ? { payos: { code:payosIntent.code, token:payosIntent.token, ...payosStatus } } : {}),
       messengerUrl: cfg.messengerEnabled ? cfg.messengerUrl : null,
       zaloUrl: cfg.zaloEnabled ? cfg.zaloUrl : null,
     };

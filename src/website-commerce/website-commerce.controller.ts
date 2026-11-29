@@ -1,10 +1,20 @@
-import { Body, Controller, Get, Header, Post, Query, Req, UseGuards } from "@nestjs/common";
+import { Body, Controller, Get, Header, HttpCode, Post, Query, Req, UseGuards } from "@nestjs/common";
 import { CustomerJwtGuard } from "../storefront/customer-jwt.guard";
+import { PayosService } from "./payos.service";
 import { WebsiteCommerceService } from "./website-commerce.service";
 
 @Controller("storefront/commerce")
 export class WebsiteCommerceController {
-  constructor(private readonly service: WebsiteCommerceService) {}
+  constructor(private readonly service: WebsiteCommerceService, private readonly payos: PayosService) {}
+
+  @Post("payos/webhook")
+  @HttpCode(200)
+  webhook(@Body() body:any) { return this.payos.webhook(body); }
+
+  @Post("payos/status")
+  @HttpCode(200)
+  @Header("Cache-Control", "no-store, private")
+  paymentStatus(@Body() body:any) { return this.payos.status(body); }
 
   // Public read-only geography. No customer lookup or shipping operations.
   @Get("addresses/provinces")

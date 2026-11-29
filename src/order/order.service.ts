@@ -4677,6 +4677,9 @@ export class OrderService implements OnModuleInit {
       if (intents.length && ["VN_WEB", "INTL_WEB"].includes(String(live.salesChannel))) {
         if (intents.length !== 1) throw new BadRequestException("Đơn có nhiều yêu cầu VietQR; cần kiểm tra thủ công.");
         const intent = intents[0];
+        if (String(intent.transactionRef || "").includes(":PAYOS:") && paymentStatus === PaymentStatus.PAID && (intent.status !== PaymentStatus.PAID || live.paymentStatus !== PaymentStatus.PAID)) {
+          throw new BadRequestException("Đơn payOS chờ xác nhận tự động từ ngân hàng. Kiểm tra giao dịch payOS trước khi xử lý.");
+        }
         if (paymentStatus !== PaymentStatus.PAID) {
           if (paymentStatus !== live.paymentStatus) throw new BadRequestException("Không đổi trạng thái VietQR thủ công. Dùng quy trình hoàn tiền nếu cần.");
         } else {
