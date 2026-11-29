@@ -4,6 +4,7 @@ import {
   Delete,
   ForbiddenException,
   Get,
+  Header,
   Param,
   Patch,
   Post,
@@ -209,6 +210,36 @@ export class OrderController {
     this.assertPermission(req.user, "settings.edit");
     return this.orderService.savePosBankAccounts(body);
   }
+
+  @Get("pos-payos/active")
+  @Header("Cache-Control", "no-store, private")
+  @RequirePermissions("orders.create")
+  posPayosActive(@Req() req: Request & { user?: any }) { return this.orderService.posPayosActive(req.user); }
+
+  @Post("pos-payos/start")
+  @RequirePermissions("orders.create")
+  posPayosStart(@Body() body:any,@Req() req: Request & { user?: any }) { return this.orderService.posPayosStart(body,req.user); }
+
+  @Get("pos-payos/:code/status")
+  @Header("Cache-Control", "no-store, private")
+  @RequirePermissions("orders.create")
+  posPayosStatus(@Param("code") code:string,@Req() req: Request & { user?: any }) { return this.orderService.posPayosStatus(Number(code),req.user); }
+
+  @Post("pos-payos/:code/retry")
+  @RequirePermissions("orders.create")
+  posPayosRetry(@Param("code") code:string,@Req() req: Request & { user?: any }) { return this.orderService.posPayosStatus(Number(code),req.user,true); }
+
+  @Post("pos-payos/:code/cancel")
+  @RequirePermissions("orders.create")
+  posPayosCancel(@Param("code") code:string,@Req() req: Request & { user?: any }) { return this.orderService.posPayosCancel(Number(code),req.user); }
+
+  @Post("pos-payos/:code/finalize")
+  @RequirePermissions("orders.create")
+  posPayosFinalize(@Param("code") code:string,@Req() req: Request & { user?: any }) { return this.orderService.posPayosFinalize(Number(code),req.user); }
+
+  @Post("pos-payos/:code/ack")
+  @RequirePermissions("orders.create")
+  posPayosAck(@Param("code") code:string,@Req() req: Request & { user?: any }) { return this.orderService.posPayosAcknowledge(Number(code),req.user); }
 
   @Get(":id")
   async getOrderById(

@@ -1,0 +1,93 @@
+import { BadRequestException, ForbiddenException, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
+import { createHash, createHmac, randomInt, timingSafeEqual } from "node:crypto";
+import { PrismaService } from "../prisma/prisma.service";
+const qr: { toDataURL: (value: string, options: any) => Promise<string> } = require("qrcode");
+const PREFIX = "POS_PAYOS_";
+const ACTIVE = "POS_PAYOS_ACTIVE_";
+const digest = (s: string) => createHash("sha256").update(s).digest("hex");
+const ordered = (o: Record<string, unknown>) => Object.fromEntries(Object.keys(o).sort().map(k => [k, o[k]]));
+const signature = (data: Record<string, unknown>, key: string) => createHmac("sha256", key).update(Object.entries(ordered(data)).map(([k,v]) => {
+  if (Array.isArray(v)) v = JSON.stringify(v.map(x => x && typeof x === "object" && !Array.isArray(x) ? ordered(x) : x));
+  if (v == null || v === "null" || v === "undefined") v = "";
+  return `${k}=${v}`;
+}).join("&")).digest("hex");
+const validSignature = (a: string, b: string) => /^[a-f0-9]{64}$/i.test(a) && /^[a-f0-9]{64}$/i.test(b) && timingSafeEqual(Buffer.from(a,"hex"),Buffer.from(b,"hex"));
+export const posPayosEnabled = () => process.env.PAYOS_ENABLED === "true" && process.env.PAYOS_POS_ENABLED === "true";
+export const posPayosSources = () => String(process.env.PAYOS_POS_SOURCE_IDS || "").split(",").map(x=>x.trim()).filter(Boolean);
+export const posPayosSourceAllowed = (s:any) => s?.isActive === true && !["CASH","COD"].includes(String(s.type||"").toUpperCase()) && posPayosSources().some(x=>x===String(s.id)||x===String(s.code));
+export type PosPayosRecord = {
+  code:number; staffId:string; branchId:string; amount:number; total:number; sourceId:string; sourceName:string;
+  paymentIndex:number; bankBin:string; accountNumber:string; accountName:string; payload:any;
+  expiresAt:number; linkId?:string; qrUrl?:string; checkoutUrl?:string; description?:string; bankVerified?:boolean;
+  amountPaid:number; providerStatus?:string; verifiedAt?:string; review?:string; references?:string[];
+  lastCreate?:number; lastCheck?:number; orderId?:string; orderCode?:string; financeSynced?:boolean;
+};
+export class PosPayosService {
+  constructor(private readonly prisma:PrismaService) {}
+  staff(user:any) { const id=String(user?.id||"").trim(); if(!id) throw new ForbiddenException("Thiếu định danh nhân viên.");return id; }
+  private key(staffId:string){return ACTIVE+digest(staffId);}
+  async lockActive(tx:any,staffId:string){
+    const key=this.key(staffId);
+    await tx.$executeRaw`INSERT INTO "SystemSetting" ("key","value","createdAt","updatedAt") VALUES (${key}, '{}'::jsonb, NOW(), NOW()) ON CONFLICT ("key") DO NOTHING`;
+    await tx.$queryRaw`SELECT "key" FROM "SystemSetting" WHERE "key" = ${key} FOR UPDATE`;
+    const row=await tx.systemSetting.findUnique({where:{key}});
+    return Number(row?.value?.code||0);
+  }
+  async get(code:number,db:any=this.prisma):Promise<PosPayosRecord|null>{
+    if(!Number.isSafeInteger(code)||code<1000000000000||code>=9000000000000) return null;
+    const row=await db.systemSetting.findUnique({where:{key:PREFIX+code}});
+    return row?.value as PosPayosRecord || null;
+  }
+  async own(code:number,staffId:string,db:any=this.prisma){const r=await this.get(code,db);if(!r||r.staffId!==staffId)throw new NotFoundException("Không tìm thấy phiên thanh toán POS.");return r;}
+  async active(staffId:string){const row=await this.prisma.systemSetting.findUnique({where:{key:this.key(staffId)}});return this.get(Number((row?.value as any)?.code||0));}
+  private credentials(){const client=process.env.PAYOS_CLIENT_ID?.trim(),api=process.env.PAYOS_API_KEY?.trim(),secret=process.env.PAYOS_CHECKSUM_KEY?.trim();if(!client||!api||!secret)throw new ServiceUnavailableException("Thiếu cấu hình payOS.");return {client,api,secret};}
+  private origin(){const u=new URL(process.env.PAYOS_STOREFRONT_URL||"https://web.the1970.co");if(u.protocol!=="https:"||u.username||u.password)throw new ServiceUnavailableException("URL payOS không hợp lệ.");return u.origin;}
+  private async request(path:string,body?:Record<string,unknown>){const {client,api,secret}=this.credentials();const res=await fetch("https://api-merchant.payos.vn"+path,{method:body?"POST":"GET",headers:{"x-client-id":client,"x-api-key":api,"Content-Type":"application/json",Accept:"application/json"},...(body?{body:JSON.stringify(body)}:{}),cache:"no-store",redirect:"error",signal:AbortSignal.timeout(10000)});const j=await res.json().catch(()=>null);if(!res.ok||j?.code!=="00"||!j?.data||!validSignature(String(j.signature||""),signature(j.data,secret)))throw new ServiceUnavailableException("Chưa xác minh được phản hồi payOS.");return j.data;}
+  private link(value:any){const s=String(value||"");if(!/^[a-zA-Z0-9-]{10,100}$/.test(s))throw new ServiceUnavailableException("Mã link payOS không hợp lệ.");return s;}
+  private async patch(code:number,fn:(r:PosPayosRecord)=>PosPayosRecord){return this.prisma.$transaction(async tx=>{await tx.$queryRaw`SELECT "key" FROM "SystemSetting" WHERE "key" = ${PREFIX+code} FOR UPDATE`;const live=await this.get(code,tx);if(!live)throw new NotFoundException();const next=fn(live);await tx.systemSetting.update({where:{key:PREFIX+code},data:{value:next as any}});return next;});}
+  async prepare(input:Omit<PosPayosRecord,"code"|"expiresAt"|"amountPaid">){
+    if(!posPayosEnabled())throw new BadRequestException("POS payOS chưa bật.");this.credentials();this.origin();
+    const code=randomInt(1000000000000,9000000000000);
+    const r:PosPayosRecord={...input,code,expiresAt:Math.floor(Date.now()/1000)+30*60,amountPaid:0};
+    const record=await this.prisma.$transaction(async tx=>{const existing=await this.lockActive(tx,r.staffId);if(existing){const previous=await this.get(existing,tx);if(previous)throw new BadRequestException("Đang có phiên payOS chưa kết thúc. Mở lại phiên hiện tại.");}await tx.systemSetting.create({data:{key:PREFIX+code,value:r as any}});await tx.systemSetting.update({where:{key:this.key(r.staffId)},data:{value:{code}}});return r;});
+    await this.createLink(record.code);return this.view((await this.get(code))!);
+  }
+  async createLink(code:number){
+    if(!posPayosEnabled())return;
+    let claim=false;
+    const r=await this.patch(code,l=>{if(l.linkId||l.review||l.orderId||l.expiresAt<=Date.now()/1000||Date.now()-(l.lastCreate||0)<15000)return l;claim=true;return {...l,lastCreate:Date.now()};});
+    if(!claim)return;
+    try{
+      const root=this.origin();const fields={amount:r.amount,cancelUrl:root,description:`P${String(code).slice(-8)}`,orderCode:code,returnUrl:root};
+      const data=await this.request("/v2/payment-requests",{...fields,expiredAt:r.expiresAt,signature:signature(fields,this.credentials().secret)});
+      if(Number(data.orderCode)!==code||Number(data.amount)!==r.amount||data.currency!=="VND")throw new ServiceUnavailableException("Yêu cầu payOS không khớp.");
+      const linkId=this.link(data.paymentLinkId),url=new URL(String(data.checkoutUrl||""));if(url.origin!=="https://pay.payos.vn"||url.username||url.password)throw new ServiceUnavailableException("URL payOS không hợp lệ.");
+      const bankVerified=String(data.bin)===r.bankBin&&String(data.accountNumber||"").replace(/\s/g,"")===r.accountNumber;
+      await this.patch(code,l=>{if(l.linkId&&l.linkId!==linkId)throw new ServiceUnavailableException("Mã link không khớp.");return {...l,linkId,bankVerified,description:String(data.description||fields.description),checkoutUrl:url.toString(),...(!bankVerified?{review:"Tài khoản nhận tiền payOS không khớp tài khoản QR POS. Không chuyển tiền."}:{})};});
+      if(bankVerified&&typeof data.qrCode==="string"&&data.qrCode.length>0&&data.qrCode.length<=4096){const qrUrl=await qr.toDataURL(data.qrCode,{width:360,margin:3,errorCorrectionLevel:"M"});await this.patch(code,l=>({...l,qrUrl}));}
+    }catch{try{await this.sync(code);}catch{/* Keep the same code for retry. Never generate another QR. */}}
+  }
+  private async apply(code:number,data:any,expectedLink?:string){
+    const linkId=this.link(data.id),paid=data.amountPaid,remaining=data.amountRemaining,status=String(data.status||"");
+    if(Number(data.orderCode)!==code||!Number.isSafeInteger(paid)||paid<0||!Number.isSafeInteger(remaining)||remaining<0||!status)throw new ServiceUnavailableException("Số tiền payOS không hợp lệ.");
+    return this.patch(code,l=>{
+      if(Number(data.amount)!==l.amount||(l.linkId&&l.linkId!==linkId)||(expectedLink&&expectedLink!==linkId))throw new ServiceUnavailableException("Thông tin payOS không khớp.");
+      if(paid<l.amountPaid||l.verifiedAt&&status!=="PAID"||["CANCELLED","EXPIRED"].includes(l.providerStatus||"")&&paid===l.amountPaid&&status==="PENDING")return l;
+      const references=Array.isArray(data.transactions)?data.transactions.map((t:any)=>String(t?.reference||"").slice(0,120)).filter(Boolean).slice(0,100):[];
+      const next:PosPayosRecord={...l,linkId,amountPaid:paid,providerStatus:status,references:references.length?references:(l.references||[])};
+      if(paid>l.amount||paid>0&&l.bankVerified===false||paid>0&&["CANCELLED","EXPIRED"].includes(status)||status==="PAID"&&(paid!==l.amount||remaining!==0))next.review="Giao dịch cần đối soát; không hoàn tất POS tự động.";
+      else if(status==="PAID"&&paid===l.amount&&remaining===0&&l.bankVerified&&!l.review)next.verifiedAt=l.verifiedAt||new Date().toISOString();
+      return next;
+    });
+  }
+  async sync(code:number,expectedLink?:string){const r=await this.get(code);if(!r)return null;const data=await this.request(`/v2/payment-requests/${encodeURIComponent(r.linkId||String(code))}`);return this.apply(code,data,expectedLink);}
+  // Called only after the existing website webhook verifies the provider signature.
+  async signedWebhook(data:any){const code=Number(data.orderCode);if(!await this.get(code))return false;const r=await this.sync(code,this.link(data.paymentLinkId));if(!r||r.amountPaid<Number(data.amount)||r.amountPaid===r.amount&&r.providerStatus!=="PAID")throw new ServiceUnavailableException("Giao dịch POS đang đồng bộ.");return true;}
+  async status(code:number,staffId:string,retry=false){let r=await this.own(code,staffId);if(!r.orderId&&!r.verifiedAt){let claim=false;await this.patch(code,l=>{if(Date.now()-(l.lastCheck||0)<5000)return l;claim=true;return {...l,lastCheck:Date.now()};});if(claim){try{await this.sync(code);}catch{/* no inference */}}if(retry)await this.createLink(code);r=await this.own(code,staffId);}return this.view(r);}
+  async cancel(code:number,staffId:string){const r=await this.own(code,staffId);if(r.orderId||r.verifiedAt||r.amountPaid>0)throw new BadRequestException("Đã nhận tiền; không được hủy yêu cầu. Cần đối soát.");if(!r.linkId)throw new BadRequestException("Chưa xác minh được link. Thử lại kiểm tra trước khi hủy.");const live=await this.sync(code);if(!live||live.amountPaid>0||live.verifiedAt)throw new BadRequestException("Đã nhận tiền; không được hủy.");if(!["CANCELLED","EXPIRED"].includes(live.providerStatus||"")){const data=await this.request(`/v2/payment-requests/${encodeURIComponent(r.linkId)}/cancel`,{cancellationReason:"POS cancelled by staff"});await this.apply(code,data);}return this.view((await this.get(code))!);}
+  async acknowledge(code:number,staffId:string){await this.prisma.$transaction(async tx=>{const active=await this.lockActive(tx,staffId);if(active!==code)return;await tx.$queryRaw`SELECT "key" FROM "SystemSetting" WHERE "key" = ${PREFIX+code} FOR UPDATE`;const r=await this.own(code,staffId,tx);if(!(r.orderId&&r.financeSynced)&&!(r.amountPaid===0&&["CANCELLED","EXPIRED"].includes(r.providerStatus||"")))throw new BadRequestException("Phiên thanh toán chưa kết thúc.");await tx.systemSetting.update({where:{key:this.key(staffId)},data:{value:{}}});});return {ok:true};}
+  async lockForFinalization(tx:any,code:number,staffId:string){const active=await this.lockActive(tx,staffId);await tx.$queryRaw`SELECT "key" FROM "SystemSetting" WHERE "key" = ${PREFIX+code} FOR UPDATE`;const r=await this.own(code,staffId,tx);if(r.orderId)return r;if(active!==code||r.review||!r.bankVerified||!r.verifiedAt||r.amountPaid!==r.amount||r.providerStatus!=="PAID")throw new BadRequestException("payOS chưa xác nhận đủ tiền.");return r;}
+  async consume(tx:any,r:PosPayosRecord,order:any){await tx.systemSetting.update({where:{key:PREFIX+r.code},data:{value:{...r,orderId:String(order.id),orderCode:String(order.orderCode)} as any}});}
+  async markFinanceSynced(tx:any,r:PosPayosRecord){await tx.systemSetting.update({where:{key:PREFIX+r.code},data:{value:{...r,financeSynced:true} as any}});}
+  view(r:PosPayosRecord){const state=r.orderId?(r.financeSynced?"COMPLETED":"SAVED_PENDING_FINANCE"):r.amountPaid===0&&["CANCELLED","EXPIRED"].includes(r.providerStatus||"")?"CLOSED":r.review||r.amountPaid>0&&!r.bankVerified?"REVIEW":r.verifiedAt?"PAID":r.amountPaid>0?"PARTIAL":r.expiresAt<=Date.now()/1000?"EXPIRED_PENDING":r.linkId&&r.bankVerified?"PENDING":"LINK_UNAVAILABLE";const show=r.bankVerified&&r.expiresAt>Date.now()/1000&&state==="PENDING";return {code:r.code,branchId:r.branchId,amount:r.amount,total:r.total,amountPaid:r.amountPaid,state,sourceName:r.sourceName,customerName:String(r.payload?.customerName||""),itemCount:Array.isArray(r.payload?.items)?r.payload.items.reduce((n:number,i:any)=>n+Number(i.qty),0):0,otherPayments:(r.payload?.payments||[]).filter((_:any,i:number)=>i!==r.paymentIndex).map((p:any)=>({amount:p.amount,sourceId:p.paymentSourceId})),qrUrl:show?r.qrUrl||null:null,checkoutUrl:show?r.checkoutUrl||null:null,description:r.description||null,accountNumber:r.accountNumber,accountName:r.accountName,review:r.review||(r.amountPaid>0&&!r.bankVerified?"Có tiền về nhưng chưa xác minh tài khoản nhận. Cần quản lý đối soát.":null),orderId:r.orderId||null,orderCode:r.orderCode||null};}
+}

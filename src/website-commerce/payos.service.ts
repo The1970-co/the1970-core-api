@@ -1,6 +1,7 @@
 import { BadRequestException, Injectable, Logger, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
 import { createHash, createHmac, randomBytes, randomInt, timingSafeEqual } from "node:crypto";
 import { PrismaService } from "../prisma/prisma.service";
+import { PosPayosService } from "../order/pos-payos.service";
 
 // The existing backend already uses qrcode. No public QR image provider receives the payment payload.
 const qr: { toDataURL: (value: string, options: {width:number;margin:number;errorCorrectionLevel:string}) => Promise<string> } = require("qrcode");
@@ -141,8 +142,12 @@ export class PayosService {
     if(!data||typeof data!=="object"||Array.isArray(data)||!equal(String(body?.signature||""),paymentSignature(data,secret)))throw new BadRequestException("Chữ ký payOS không hợp lệ.");
     const code=Number(data.orderCode);
     // payOS sends a signed sample during webhook registration; acknowledge unknown orders without changes.
-    if(!Number.isSafeInteger(code)||!await this.record(code))return {success:true};
+    if(!Number.isSafeInteger(code))return {success:true};
     if(body.success!==true||body.code!=="00"||data.code!=="00"||data.currency!=="VND"||!Number.isSafeInteger(Number(data.amount))||Number(data.amount)<=0)return {success:true};
+    if(!await this.record(code)){
+      await new PosPayosService(this.prisma).signedWebhook(data);
+      return {success:true};
+    }
     // Do not count webhook amounts directly. Fetch verified cumulative paid amount, including split/replayed events.
     const result=await this.sync(code,this.linkId(data.paymentLinkId));
     // If the authoritative read lags behind the signed event, request a provider retry.
