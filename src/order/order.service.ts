@@ -19,7 +19,7 @@ import { ShipmentService } from "../shipment/shipment.service";
 import { PromotionsService } from "../promotions/promotions.service";
 import { PromotionEngineService } from "../promotions/promotion-engine.service";
 import { MobilePushService } from "../mobile-push/mobile-push.service";
-import { PosPayosService, PosPayosRecord, posPayosEnabled, posPayosSourceAllowed } from "./pos-payos.service";
+import { PosPayosService, PosPayosRecord, posPayosEnabled, posPayosSourceAllowed, posPayosBankBin, posPayosBankAccount, posPayosAccountAllowed } from "./pos-payos.service";
 
 type TxClient = Omit<
   PrismaClient,
@@ -138,10 +138,10 @@ export class OrderService implements OnModuleInit {
     `);
   }
 
-  async getPosBankAccounts() {
-    await this.ensurePosBankAccountTable();
+  async getPosBankAccounts(db: Prisma.TransactionClient = this.prisma) {
+    if(db === this.prisma) await this.ensurePosBankAccountTable();
 
-    const rows = await this.prisma.$queryRawUnsafe<any[]>(`
+    const rows = await db.$queryRawUnsafe<any[]>(`
       SELECT
         "id", "slot", "label", "bankCode", "bankName",
         "accountNumber", "accountName", "isActive", "sortOrder"
@@ -1770,12 +1770,33 @@ export class OrderService implements OnModuleInit {
 
   private posPayos() { return new PosPayosService(this.prisma); }
 
+  // A missing QR selection is legitimate (manual transfer without printing QR).
+  // A selected QR must match the current database account, regardless of source code.
+  private posPayosHasQrSelection(payment:any) {
+    return Boolean(payment.qrAccountId || payment.qrBankBin || payment.qrAccountNumber);
+  }
+
+  private posPayosSelectedAccount(payment:any, accounts:any[]) {
+    if(!this.posPayosHasQrSelection(payment)) return null;
+    if(!posPayosBankAccount())throw new BadRequestException("Chưa cấu hình tài khoản nhận tiền POS payOS (PAYOS_POS_BANK_ACCOUNT).");
+    const id=String(payment.qrAccountId||"");
+    const account=accounts.find(a=>String(a.id)===id&&a.isActive===true);
+    if(!account)throw new BadRequestException("Chọn tài khoản QR cho nguồn chuyển khoản trước khi thanh toán.");
+    const bin=posPayosBankBin(account);
+    const selectedBin=String(payment.qrBankBin||"");
+    const selectedNumber=String(payment.qrAccountNumber||"").replace(/\s/g,"");
+    if(!bin||bin!==selectedBin||String(account.accountNumber||"").replace(/\s/g,"")!==selectedNumber)throw new BadRequestException("Tài khoản QR đã thay đổi hoặc chưa xác minh được. Tải lại POS và chọn đúng tài khoản trước khi thanh toán.");
+    return account;
+  }
+
   async posPayosActive(user:any) {
     const service=this.posPayos(), staff=service.staff(user);
     const active=await service.active(staff);
     if(active) { this.ensureBranchAccess(user,active.branchId); this.assertOrderActionPermission(user,"orders.create",active.branchId); }
     const sources=posPayosEnabled()?await this.prisma.paymentSource.findMany({where:{isActive:true}}):[];
-    return {enabled:posPayosEnabled(), sourceIds:sources.filter(posPayosSourceAllowed).map(x=>x.id), active:active?service.view(active):null};
+    const enabled=posPayosEnabled(), bankAccount=enabled?posPayosBankAccount():null;
+    const qrAccounts=bankAccount?(await this.getPosBankAccounts()).filter(posPayosAccountAllowed).map(a=>({id:String(a.id),bin:posPayosBankBin(a),accountNumber:String(a.accountNumber).replace(/\s/g,"")})):[];
+    return {enabled, sourceIds:sources.filter(posPayosSourceAllowed).map(x=>x.id), bankConfigured:!!bankAccount, qrAccounts, active:active?service.view(active):null};
   }
 
   async posPayosStart(input:any,user:any) {
@@ -1790,24 +1811,22 @@ export class OrderService implements OnModuleInit {
     if(!customerName&&!customerPhone)throw new BadRequestException("Thiếu khách hàng.");
     const items=(Array.isArray(body.items)?body.items:[]).map((i:any)=>({variantId:String(i.variantId||""),qty:Number(i.qty)}));
     if(!items.length||items.length>200||items.some((i:any)=>!i.variantId||!Number.isSafeInteger(i.qty)||i.qty<=0||i.qty>1000))throw new BadRequestException("Sản phẩm/số lượng không hợp lệ.");
-    const payments=(Array.isArray(body.payments)?body.payments:[]).map((x:any)=>({paymentSourceId:String(x.paymentSourceId||""),amount:Number(x.amount)}));
+    const payments=(Array.isArray(body.payments)?body.payments:[]).map((x:any)=>({paymentSourceId:String(x.paymentSourceId||""),amount:Number(x.amount),qrAccountId:String(x.qrAccountId||""),qrBankBin:String(x.qrBankBin||""),qrAccountNumber:String(x.qrAccountNumber||"")}));
     const paymentIndex=Number(input.paymentIndex), row=payments[paymentIndex];
     if(!Number.isInteger(paymentIndex)||!row||payments.length>20||payments.some((x:any)=>!x.paymentSourceId||!Number.isSafeInteger(x.amount)||x.amount<=0))throw new BadRequestException("Nguồn tiền không hợp lệ.");
     const sources=await this.prisma.paymentSource.findMany({where:{id:{in:payments.map((x:any)=>x.paymentSourceId)}}});
     const sourceMap=new Map(sources.map(x=>[x.id,x]));
     for(const p of payments){const source=sourceMap.get(p.paymentSourceId);if(!source||!source.isActive||source.branchId&&source.branchId!==branchId||String(source.type).toUpperCase()==="COD")throw new BadRequestException("Nguồn tiền không hợp lệ cho POS payOS.");}
     const source=sourceMap.get(row.paymentSourceId)!;
-    if(!posPayosSourceAllowed(source))throw new BadRequestException("Nguồn tiền chưa được phép dùng payOS.");
-    if(payments.filter((p:any)=>posPayosSourceAllowed(sourceMap.get(p.paymentSourceId))).length!==1)throw new BadRequestException("Mỗi đơn POS chỉ dùng một khoản QR payOS. Hãy gộp các khoản chuyển khoản payOS.");
-    // Only use the account selected by staff in the existing POS configuration.
+    if(!posPayosSourceAllowed(source))throw new BadRequestException("Nguồn tiền không hợp lệ cho chuyển khoản payOS.");
     const accounts=await this.getPosBankAccounts();
-    const account=accounts.find(a=>String(a.id)===String(input.qrAccountId||"")&&a.isActive);
-    if(!account)throw new BadRequestException("Chọn tài khoản QR POS đã liên kết payOS.");
-    const aliases:Record<string,string>={mb:"970422",mbbank:"970422",vietcombank:"970436",vcb:"970436",acb:"970416",bidv:"970418",techcombank:"970407",tcb:"970407",ocb:"970448",msb:"970426",vpbank:"970432",vpb:"970432",vietinbank:"970415",icb:"970415",agribank:"970405",vba:"970405",tpbank:"970423",tpb:"970423",kienlongbank:"970452",klb:"970452"};
-    const bankCode=String(account.bankCode||"").trim(),bankBin=/^\d{6}$/.test(bankCode)?bankCode:aliases[bankCode.toLowerCase().replace(/[^a-z0-9]/g,"")];
-    if(!bankBin)throw new BadRequestException("Cần mã BIN ngân hàng 6 số trong cấu hình QR POS.");
+    const eligibleIndexes=payments.flatMap((p:any,i:number)=>posPayosSourceAllowed(sourceMap.get(p.paymentSourceId))&&posPayosAccountAllowed(this.posPayosSelectedAccount(p,accounts))?[i]:[]);
+    if(eligibleIndexes.length!==1||eligibleIndexes[0]!==paymentIndex)throw new BadRequestException("Chỉ tạo một QR payOS cho tài khoản ngân hàng đã liên kết. Tài khoản khác dùng VietQR thông thường.");
+    const account=this.posPayosSelectedAccount(row,accounts);
+    if(String(input.qrAccountId||"")!==String(account.id))throw new BadRequestException("Tài khoản QR không khớp lựa chọn thanh toán.");
+    const bankBin=posPayosBankBin(account);
     // Recalculate using the same promotion engine as createOrder, before showing a payment QR.
-    const variants=await this.prisma.productVariant.findMany({where:{id:{in:items.map((i:any)=>i.variantId)}},include:{product:{select:{id:true}}}});
+    const variants=await this.prisma.productVariant.findMany({where:{id:{in:items.map((i:any)=>i.variantId)}},include:{product:{select:{id:true,name:true}}}});
     const variantMap=new Map(variants.map(v=>[v.id,v]));
     const promoItems=items.map((i:any)=>{const v=variantMap.get(i.variantId);if(!v)throw new BadRequestException("Sản phẩm không tồn tại.");return {productId:v.product?.id||null,variantId:v.id,quantity:i.qty,unitPrice:this.toNumber(v.price)};});
     const promotions=await this.promotionsService.getActivePromotions({branchId,salesChannel:SalesChannel.POS});
@@ -1817,7 +1836,12 @@ export class OrderService implements OnModuleInit {
     const total=Math.max(0,Number(result.subtotal)-Number(result.totalDiscountAmount||0)-discountAmount);
     if(!Number.isSafeInteger(total)||total<=0||payments.reduce((n:number,x:any)=>n+x.amount,0)!==total)throw new BadRequestException("Giá/khuyến mại đã thay đổi hoặc số tiền chưa khớp. Kiểm tra lại POS trước khi tạo QR.");
     const payload={salesChannel:"POS",isPosSale:true,branchId,customerName:customerName||"Khách POS",customerPhone,note:String(body.note||"").slice(0,2000),mode:"approve",discountAmount,payments,paidAmount:total,paymentNote:"Thanh toán POS",items};
-    return service.prepare({staffId:staff,branchId,amount:row.amount,total,sourceId:source.id,sourceName:source.name,paymentIndex,bankBin,accountNumber:String(account.accountNumber).replace(/\s/g,""),accountName:String(account.accountName),payload});
+    return service.prepare({staffId:staff,branchId,amount:row.amount,total,sourceId:source.id,sourceName:source.name,paymentIndex,bankBin,accountNumber:String(account.accountNumber).replace(/\s/g,""),accountName:String(account.accountName),payload,receipt:{
+      createdAt:new Date().toISOString(),branchName:String(branch.name||branchId),customerPhone,note:String(body.note||""),
+      subtotal:Number(result.subtotal),discount:Number(result.subtotal)-total,
+      items:items.map((i:any)=>{const v=variantMap.get(i.variantId)!;return {sku:String(v.sku||""),productName:String(v.product?.name||"Sản phẩm"),color:String(v.color||""),size:String(v.size||""),qty:i.qty,price:this.toNumber(v.price)};}),
+      payments:payments.map((p:any)=>({sourceName:String(sourceMap.get(p.paymentSourceId)?.name||"Nguồn tiền"),amount:p.amount})),
+    }});
   }
 
   private async checkedPosPayos(code:number,user:any){const service=this.posPayos(),staff=service.staff(user),r=await service.own(code,staff);this.ensureBranchAccess(user,r.branchId);this.assertOrderActionPermission(user,"orders.create",r.branchId);return {service,staff,r};}
@@ -2103,6 +2127,13 @@ export class OrderService implements OnModuleInit {
         if (posPayosRecord && (branchId !== posPayosRecord.branchId || salesChannel !== SalesChannel.POS || mode !== "approve" || finalAmountNumber !== posPayosRecord.total)) {
           throw new BadRequestException("Giá/khuyến mại hoặc chi nhánh đã thay đổi sau khi khách chuyển tiền. Giữ phiên payOS để đối soát; không tạo đơn sai số tiền.");
         }
+        if (posPayosRecord?.receipt) {
+          const snapshot=posPayosRecord.receipt;
+          if (snapshot.subtotal!==totalAmount || snapshot.discount!==discountAmountNumber || snapshot.items.length!==rawPreparedItems.length || snapshot.items.some((line,index)=>{
+            const current=rawPreparedItems[index];
+            return line.sku!==current.sku || line.qty!==current.qty || line.price!==current.unitPriceNumber;
+          })) throw new BadRequestException("Chi tiết giá trên bill đã thay đổi. Giữ phiên payOS để quản lý đối soát; không tạo đơn khác với bill đã in.");
+        }
         const discountAmount = new Prisma.Decimal(discountAmountNumber);
         const shippingFee = new Prisma.Decimal(shippingFeeNumber);
         const finalAmount = new Prisma.Decimal(finalAmountNumber);
@@ -2142,6 +2173,9 @@ export class OrderService implements OnModuleInit {
               0
             ),
             note: paymentInput?.note || body.paymentNote || null,
+            qrAccountId: String(paymentInput?.qrAccountId || ""),
+            qrBankBin: String(paymentInput?.qrBankBin || ""),
+            qrAccountNumber: String(paymentInput?.qrAccountNumber || ""),
           }))
           .filter((payment: any) => payment.amount > 0);
 
@@ -2177,10 +2211,18 @@ export class OrderService implements OnModuleInit {
           }
         }
 
-        // For configured POS transfers, legacy /orders cannot claim money received.
-        // Only the server-verified POS payOS finalization may create that payment.
-        if (isPosSale && posPayosEnabled() && !posPayosRecord && cleanedPayments.some((p:any)=>posPayosSourceAllowed(paymentSourceMap.get(String(p.paymentSourceId))))) {
-          throw new BadRequestException("Nguồn tiền POS này dùng payOS. Hãy in QR payOS và chờ xác nhận nhận tiền trước khi hoàn tất đơn.");
+        // Keep legacy POS for other banks even when the ledger source is the same.
+        // Verify the account selection on the server; a linked account must use
+        // a verified payOS intent. No changes to Website/COD or other sources.
+        if (isPosSale && posPayosEnabled() && !posPayosRecord) {
+          const candidates=cleanedPayments.filter((p:any)=>posPayosSourceAllowed(paymentSourceMap.get(String(p.paymentSourceId)))&&this.posPayosHasQrSelection(p));
+          if(candidates.length){
+            const accounts=await this.getPosBankAccounts(tx);
+            for(const payment of candidates){
+              const account=this.posPayosSelectedAccount(payment,accounts);
+              if(posPayosAccountAllowed(account))throw new BadRequestException("Tài khoản QR này dùng payOS. Hãy in bill payOS và chờ xác nhận nhận tiền trước khi hoàn tất đơn.");
+            }
+          }
         }
 
         // Backend là nguồn sự thật cuối cùng cho số tiền phải thu.
@@ -2266,7 +2308,7 @@ export class OrderService implements OnModuleInit {
 
         const order = await tx.order.create({
           data: {
-            orderCode: `ORD-${Date.now()}`,
+            orderCode: posPayosRecord?.receipt?.orderCode || `ORD-${Date.now()}`,
             salesChannel,
             customerId,
             customerName: customerName || null,
@@ -2642,7 +2684,11 @@ export class OrderService implements OnModuleInit {
           }else await this.createPosCashVouchers(this.prisma,voucherInput);
         }
       } catch (error) {
-        console.error("[POS_CASH_VOUCHER_SYNC_FAILED]", error);
+        console.error("[POS_CASH_VOUCHER_SYNC_FAILED]", {
+          orderCode: finalOrderAny?.orderCode, posPayosCode,
+          code: (error as any)?.code, databaseCode: (error as any)?.meta?.code,
+          databaseMessage: (error as any)?.meta?.message || (error as any)?.message,
+        });
         if(posPayosCode!==undefined)throw new BadRequestException("Đơn đã lưu và tiền đã nhận, nhưng chưa đồng bộ phiếu thu. Bấm thử hoàn tất lại; không thu tiền lần nữa.");
       }
     }

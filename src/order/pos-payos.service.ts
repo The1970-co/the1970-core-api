@@ -13,12 +13,40 @@ const signature = (data: Record<string, unknown>, key: string) => createHmac("sh
 }).join("&")).digest("hex");
 const validSignature = (a: string, b: string) => /^[a-f0-9]{64}$/i.test(a) && /^[a-f0-9]{64}$/i.test(b) && timingSafeEqual(Buffer.from(a,"hex"),Buffer.from(b,"hex"));
 export const posPayosEnabled = () => process.env.PAYOS_ENABLED === "true" && process.env.PAYOS_POS_ENABLED === "true";
-export const posPayosSources = () => String(process.env.PAYOS_POS_SOURCE_IDS || "").split(",").map(x=>x.trim()).filter(Boolean);
-export const posPayosSourceAllowed = (s:any) => s?.isActive === true && !["CASH","COD"].includes(String(s.type||"").toUpperCase()) && posPayosSources().some(x=>x===String(s.id)||x===String(s.code));
+// The source is an accounting bucket, not a receiving bank account.
+// All active non-cash/non-COD sources can use the configured QR account.
+export const posPayosSourceAllowed = (s:any) => s?.isActive === true && !["CASH","COD"].includes(String(s.type||"").trim().toUpperCase());
+// A ledger source is not a bank account. Pin the actual payOS receiving account
+// independently of POS QR slots (which can be reordered/reconfigured).
+export function posPayosBankBin(account:any):string {
+  const aliases:Record<string,string>={mb:"970422",mbbank:"970422",vietcombank:"970436",vcb:"970436",acb:"970416",bidv:"970418",techcombank:"970407",tcb:"970407",ocb:"970448",msb:"970426",vpbank:"970432",vpb:"970432",vietinbank:"970415",icb:"970415",agribank:"970405",vba:"970405",tpbank:"970423",tpb:"970423",kienlongbank:"970452",klb:"970452",sacombank:"970403",stb:"970403",hdbank:"970437",hdb:"970437",vib:"970441",shb:"970443",lpbank:"970449",lpb:"970449"};
+  for(const raw of [account?.bankCode,account?.bankName]) {
+    const code=String(raw||"").trim();
+    if(/^\d{6}$/.test(code))return code;
+    const bin=aliases[code.toLowerCase().replace(/[^a-z0-9]/g,"")];
+    if(bin)return bin;
+  }
+  return "";
+}
+export function posPayosBankAccount():{bin:string;number:string}|null {
+  const raw=String(process.env.PAYOS_POS_BANK_ACCOUNT||"").trim();
+  const m=/^(\d{6}):([0-9]{4,30})$/.exec(raw);
+  return m?{bin:m[1],number:m[2]}:null;
+}
+export function posPayosAccountAllowed(account:any):boolean {
+  const target=posPayosBankAccount();
+  return !!target&&account?.isActive===true&&posPayosBankBin(account)===target.bin&&String(account.accountNumber||"").replace(/\s/g,"")===target.number;
+}
+export type PosPayosReceipt = {
+  orderCode?: string; createdAt: string; branchName: string; customerPhone: string; note: string;
+  subtotal: number; discount: number;
+  items: Array<{sku:string; productName:string; color:string; size:string; qty:number; price:number}>;
+  payments: Array<{sourceName:string; amount:number}>;
+};
 export type PosPayosRecord = {
   code:number; staffId:string; branchId:string; amount:number; total:number; sourceId:string; sourceName:string;
   paymentIndex:number; bankBin:string; accountNumber:string; accountName:string; payload:any;
-  expiresAt:number; linkId?:string; qrUrl?:string; checkoutUrl?:string; description?:string; bankVerified?:boolean;
+  receipt?:PosPayosReceipt; expiresAt:number; linkId?:string; qrUrl?:string; checkoutUrl?:string; description?:string; bankVerified?:boolean;
   amountPaid:number; providerStatus?:string; verifiedAt?:string; review?:string; references?:string[];
   lastCreate?:number; lastCheck?:number; orderId?:string; orderCode?:string; financeSynced?:boolean;
 };
@@ -47,8 +75,10 @@ export class PosPayosService {
   private async patch(code:number,fn:(r:PosPayosRecord)=>PosPayosRecord){return this.prisma.$transaction(async tx=>{await tx.$queryRaw`SELECT "key" FROM "SystemSetting" WHERE "key" = ${PREFIX+code} FOR UPDATE`;const live=await this.get(code,tx);if(!live)throw new NotFoundException();const next=fn(live);await tx.systemSetting.update({where:{key:PREFIX+code},data:{value:next as any}});return next;});}
   async prepare(input:Omit<PosPayosRecord,"code"|"expiresAt"|"amountPaid">){
     if(!posPayosEnabled())throw new BadRequestException("POS payOS chưa bật.");this.credentials();this.origin();
+    const target=posPayosBankAccount();
+    if(!target||target.bin!==input.bankBin||target.number!==input.accountNumber)throw new BadRequestException("Tài khoản QR này chưa liên kết kênh payOS POS. Kiểm tra cấu hình tài khoản nhận tiền.");
     const code=randomInt(1000000000000,9000000000000);
-    const r:PosPayosRecord={...input,code,expiresAt:Math.floor(Date.now()/1000)+30*60,amountPaid:0};
+    const r:PosPayosRecord={...input,code,...(input.receipt?{receipt:{...input.receipt,orderCode:`ORD-POS-${code}`}}:{}),expiresAt:Math.floor(Date.now()/1000)+30*60,amountPaid:0};
     const record=await this.prisma.$transaction(async tx=>{const existing=await this.lockActive(tx,r.staffId);if(existing){const previous=await this.get(existing,tx);if(previous)throw new BadRequestException("Đang có phiên payOS chưa kết thúc. Mở lại phiên hiện tại.");}await tx.systemSetting.create({data:{key:PREFIX+code,value:r as any}});await tx.systemSetting.update({where:{key:this.key(r.staffId)},data:{value:{code}}});return r;});
     await this.createLink(record.code);return this.view((await this.get(code))!);
   }
@@ -89,5 +119,5 @@ export class PosPayosService {
   async lockForFinalization(tx:any,code:number,staffId:string){const active=await this.lockActive(tx,staffId);await tx.$queryRaw`SELECT "key" FROM "SystemSetting" WHERE "key" = ${PREFIX+code} FOR UPDATE`;const r=await this.own(code,staffId,tx);if(r.orderId)return r;if(active!==code||r.review||!r.bankVerified||!r.verifiedAt||r.amountPaid!==r.amount||r.providerStatus!=="PAID")throw new BadRequestException("payOS chưa xác nhận đủ tiền.");return r;}
   async consume(tx:any,r:PosPayosRecord,order:any){await tx.systemSetting.update({where:{key:PREFIX+r.code},data:{value:{...r,orderId:String(order.id),orderCode:String(order.orderCode)} as any}});}
   async markFinanceSynced(tx:any,r:PosPayosRecord){await tx.systemSetting.update({where:{key:PREFIX+r.code},data:{value:{...r,financeSynced:true} as any}});}
-  view(r:PosPayosRecord){const state=r.orderId?(r.financeSynced?"COMPLETED":"SAVED_PENDING_FINANCE"):r.amountPaid===0&&["CANCELLED","EXPIRED"].includes(r.providerStatus||"")?"CLOSED":r.review||r.amountPaid>0&&!r.bankVerified?"REVIEW":r.verifiedAt?"PAID":r.amountPaid>0?"PARTIAL":r.expiresAt<=Date.now()/1000?"EXPIRED_PENDING":r.linkId&&r.bankVerified?"PENDING":"LINK_UNAVAILABLE";const show=r.bankVerified&&r.expiresAt>Date.now()/1000&&state==="PENDING";return {code:r.code,branchId:r.branchId,amount:r.amount,total:r.total,amountPaid:r.amountPaid,state,sourceName:r.sourceName,customerName:String(r.payload?.customerName||""),itemCount:Array.isArray(r.payload?.items)?r.payload.items.reduce((n:number,i:any)=>n+Number(i.qty),0):0,otherPayments:(r.payload?.payments||[]).filter((_:any,i:number)=>i!==r.paymentIndex).map((p:any)=>({amount:p.amount,sourceId:p.paymentSourceId})),qrUrl:show?r.qrUrl||null:null,checkoutUrl:show?r.checkoutUrl||null:null,description:r.description||null,accountNumber:r.accountNumber,accountName:r.accountName,review:r.review||(r.amountPaid>0&&!r.bankVerified?"Có tiền về nhưng chưa xác minh tài khoản nhận. Cần quản lý đối soát.":null),orderId:r.orderId||null,orderCode:r.orderCode||null};}
+  view(r:PosPayosRecord){const state=r.orderId?(r.financeSynced?"COMPLETED":"SAVED_PENDING_FINANCE"):r.amountPaid===0&&["CANCELLED","EXPIRED"].includes(r.providerStatus||"")?"CLOSED":r.review||r.amountPaid>0&&!r.bankVerified?"REVIEW":r.verifiedAt?"PAID":r.amountPaid>0?"PARTIAL":r.expiresAt<=Date.now()/1000?"EXPIRED_PENDING":r.linkId&&r.bankVerified?"PENDING":"LINK_UNAVAILABLE";const show=r.bankVerified&&r.expiresAt>Date.now()/1000&&state==="PENDING";return {receipt:r.receipt||null,code:r.code,branchId:r.branchId,amount:r.amount,total:r.total,amountPaid:r.amountPaid,state,sourceName:r.sourceName,customerName:String(r.payload?.customerName||""),itemCount:Array.isArray(r.payload?.items)?r.payload.items.reduce((n:number,i:any)=>n+Number(i.qty),0):0,otherPayments:(r.payload?.payments||[]).filter((_:any,i:number)=>i!==r.paymentIndex).map((p:any)=>({amount:p.amount,sourceId:p.paymentSourceId})),qrUrl:show?r.qrUrl||null:null,checkoutUrl:show?r.checkoutUrl||null:null,description:r.description||null,accountNumber:r.accountNumber,accountName:r.accountName,review:r.review||(r.amountPaid>0&&!r.bankVerified?"Có tiền về nhưng chưa xác minh tài khoản nhận. Cần quản lý đối soát.":null),orderId:r.orderId||null,orderCode:r.orderCode||null};}
 }
