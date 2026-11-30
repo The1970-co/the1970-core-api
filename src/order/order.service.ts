@@ -1588,6 +1588,7 @@ export class OrderService implements OnModuleInit {
       ADD COLUMN IF NOT EXISTS "partnerPhone" TEXT,
       ADD COLUMN IF NOT EXISTS "refType" TEXT,
       ADD COLUMN IF NOT EXISTS "refId" TEXT,
+      ADD COLUMN IF NOT EXISTS "orderRefId" TEXT,
       ADD COLUMN IF NOT EXISTS "createdById" TEXT,
       ADD COLUMN IF NOT EXISTS "createdByName" TEXT,
       ADD COLUMN IF NOT EXISTS "confirmedById" TEXT,
@@ -1647,7 +1648,7 @@ export class OrderService implements OnModuleInit {
     tx: any,
     input: {
       order: any;
-      payments: Array<{ paymentSourceId: string | null; amount: number; note?: string | null }>;
+      payments: Array<{ paymentSourceId: string | null; amount: number; note?: string | null; paidAt?: Date | null }>;
       paymentSourceMap: Map<string, any>;
       branchId: string;
       user?: any;
@@ -1702,7 +1703,7 @@ export class OrderService implements OnModuleInit {
           SELECT COUNT(*)::bigint AS "count"
           FROM "CashVoucher"
           WHERE "refType" = 'ORDER'
-            AND "refId" = $1
+            AND COALESCE("orderRefId", "refId") = $1
             AND "paymentSourceId" = $2
             AND ROUND(("amount")::numeric, 0) = ROUND(($3)::numeric, 0)
             AND COALESCE("status", 'DRAFT') != 'CANCELLED'
@@ -1734,7 +1735,7 @@ export class OrderService implements OnModuleInit {
             "id", "code", "voucherCode", "direction", "voucherType", "type", "status",
             "branchId", "paymentSourceId", "amount", "category", "title",
             "partnerName", "partnerPhone", "customerName", "customerPhone",
-            "refType", "refId", "note",
+            "refType", "orderRefId", "note",
             "createdById", "createdByName", "staffId", "staffName",
             "confirmedById", "confirmedByName", "confirmedAt",
             "createdAt", "updatedAt"
@@ -1745,8 +1746,8 @@ export class OrderService implements OnModuleInit {
             $7, $8, $7, $8,
             'ORDER', $9, $10,
             $11, $12, $11, $12,
-            $11, $12, NOW(),
-            NOW(), NOW()
+            $11, $12, $13,
+            $13, NOW()
           )
         `,
         id,
@@ -1761,8 +1762,9 @@ export class OrderService implements OnModuleInit {
         [`Đơn POS ${input.order.orderCode}`, `Nguồn tiền: ${sourceName}`, payment.note || ""]
           .filter(Boolean)
           .join(" | "),
-        input.user?.id || input.order.createdByStaffId || null,
-        createdByName,
+        input.order.createdByStaffId || input.user?.id || null,
+        input.order.createdByStaffName || createdByName,
+        payment.paidAt || input.order.createdAt || new Date(),
       );
     }
   }
@@ -2654,6 +2656,7 @@ export class OrderService implements OnModuleInit {
             paymentSourceId: payment.paymentSourceId,
             amount: this.toNumber(payment.amount),
             note: payment.note || null,
+            paidAt: payment.paidAt || payment.createdAt || finalOrderAny.createdAt || null,
           }));
 
         if (paidPayments.length) {
@@ -2678,10 +2681,17 @@ export class OrderService implements OnModuleInit {
               const service=this.posPayos(),r=await service.lockForFinalization(tx,posPayosCode,service.staff(user));
               if(r.financeSynced)return;
               if(r.orderId!==String(finalOrderAny.id))throw new BadRequestException("Đơn payOS không khớp.");
+              await tx.$queryRaw`SELECT "id" FROM "Order" WHERE "id" = ${String(finalOrderAny.id)} FOR UPDATE`;
               await this.createPosCashVouchers(tx,voucherInput,true);
               await service.markFinanceSynced(tx,r);
             },{maxWait:10000,timeout:20000});
-          }else await this.createPosCashVouchers(this.prisma,voucherInput);
+          }else {
+            await this.ensureOrderCashVoucherTable(this.prisma);
+            await this.prisma.$transaction(async tx => {
+              await tx.$queryRaw`SELECT "id" FROM "Order" WHERE "id" = ${String(finalOrderAny.id)} FOR UPDATE`;
+              await this.createPosCashVouchers(tx, voucherInput, true);
+            }, {maxWait:10000,timeout:20000});
+          }
         }
       } catch (error) {
         console.error("[POS_CASH_VOUCHER_SYNC_FAILED]", {

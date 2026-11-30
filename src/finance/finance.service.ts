@@ -296,7 +296,7 @@ export class FinanceService {
         LEFT JOIN "PaymentSource" ps ON ps."id" = v."paymentSourceId"
         LEFT JOIN "Branch" b ON b."id" = v."branchId"
         LEFT JOIN "Order" ref_order
-          ON ref_order."id" = v."refId"
+          ON ref_order."id" = COALESCE(v."orderRefId", v."refId")
           AND UPPER(COALESCE(v."refType", '')) = 'ORDER'
         WHERE ${voucherWhere.join(" AND ")}
           AND NOT (
@@ -427,7 +427,7 @@ export class FinanceService {
         : "RECEIPT";
 
       const dedupKey = [
-        String(voucher.refId || ""),
+        String(String(voucher.refType || "").toUpperCase() === "ORDER" ? (voucher.orderRefId || voucher.refId || "") : (voucher.refId || "")),
         String(voucher.paymentSourceId || ""),
         amount,
       ].join("|");
@@ -499,8 +499,8 @@ export class FinanceService {
       mappedCashVouchers.push({
         id: voucher.id,
         paymentSourceId: voucher.paymentSourceId || null,
-        orderId: voucher.refId || null,
-        orderCode: voucher.refType === "ORDER" ? voucher.refId : voucher.voucherCode,
+        orderId: voucher.refType === "ORDER" ? (voucher.orderRefId || voucher.refId || null) : (voucher.refId || null),
+        orderCode: voucher.refType === "ORDER" ? (voucher.orderRefId || voucher.refId) : voucher.voucherCode,
         voucherCode: voucher.voucherCode,
         branchId: voucher.branchId || "—",
         branchName: voucher.branchName || voucher.branchId || "—",
@@ -1997,6 +1997,7 @@ export class FinanceService {
       ADD COLUMN IF NOT EXISTS "partnerPhone" TEXT,
       ADD COLUMN IF NOT EXISTS "refType" TEXT,
       ADD COLUMN IF NOT EXISTS "refId" TEXT,
+      ADD COLUMN IF NOT EXISTS "orderRefId" TEXT,
       ADD COLUMN IF NOT EXISTS "createdById" TEXT,
       ADD COLUMN IF NOT EXISTS "createdByName" TEXT,
       ADD COLUMN IF NOT EXISTS "confirmedById" TEXT,
@@ -2288,7 +2289,7 @@ export class FinanceService {
         SELECT 1
         FROM "CashVoucher" cv
         WHERE cv."refType" = 'ORDER'
-          AND cv."refId" = o."id"
+          AND COALESCE(cv."orderRefId", cv."refId") = o."id"
           AND cv."paymentSourceId" = p."paymentSourceId"
           AND ROUND((cv."amount")::numeric, 0) = ROUND((p."amount")::numeric, 0)
           AND COALESCE(cv."status", 'DRAFT') != 'CANCELLED'
@@ -2416,6 +2417,7 @@ export class FinanceService {
       },
       rows: allRows.map((row) => ({
         ...row,
+        refId: String(row.refType || "").toUpperCase() === "ORDER" ? (row.orderRefId || row.refId || null) : (row.refId || null),
         amount: this.toNumber(row.amount),
         createdAt: row.createdAt,
         updatedAt: row.updatedAt,
@@ -3085,7 +3087,7 @@ export class FinanceService {
         LEFT JOIN "Branch" b ON b."id" = v."branchId"
         LEFT JOIN "PaymentSource" ps ON ps."id" = v."paymentSourceId"
         LEFT JOIN "Order" ref_order
-          ON ref_order."id" = v."refId"
+          ON ref_order."id" = COALESCE(v."orderRefId", v."refId")
           AND UPPER(COALESCE(v."refType", '')) = 'ORDER'
         WHERE ${voucherWhere.join(" AND ")}
           AND NOT (
@@ -3116,7 +3118,7 @@ export class FinanceService {
               SELECT 1
               FROM "Payment" p2
               JOIN "Order" po ON po."id" = p2."orderId"
-              WHERE p2."orderId" = v."refId"
+              WHERE p2."orderId" = COALESCE(v."orderRefId", v."refId")
                 AND p2."paymentSourceId" = v."paymentSourceId"
                 AND ROUND((p2."amount")::numeric, 0) = ROUND((v."amount")::numeric, 0)
                 AND p2."status" IN ('PAID', 'PARTIAL')

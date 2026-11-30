@@ -1626,6 +1626,7 @@ model CashVoucher {
   cancelledAt     DateTime?
   cancelledById   String?
   cancelledByName String?
+  orderRefId String?
 
   amount          Decimal         @default(0) @db.Decimal(14, 2)
   paymentSourceId String?
