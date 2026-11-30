@@ -75,6 +75,7 @@ export type PosPayosRecord = {
   code:number; staffId:string; branchId:string; amount:number; total:number; sourceId:string; sourceName:string;
   paymentIndex:number; channelId?:string; bankBin:string; accountNumber:string; accountName:string; payload:any;
   receipt?:PosPayosReceipt; expiresAt:number; linkId?:string; qrUrl?:string; checkoutUrl?:string; description?:string; bankVerified?:boolean;
+  qrAccountNumber?:string; qrAccountName?:string; virtualAccount?:boolean;
   amountPaid:number; providerStatus?:string; verifiedAt?:string; review?:string; references?:string[];
   lastCreate?:number; lastCheck?:number; orderId?:string; orderCode?:string; financeSynced?:boolean;
 };
@@ -102,7 +103,7 @@ export class PosPayosService {
     const result:Channel[]=rows.filter((row:any)=>row.value?.pending!==true).map((row:any)=>openChannel(String(row.key).slice(CHANNEL_PREFIX.length),row.value));
     const legacy=posPayosBankAccount();
     if(legacy)result.unshift({id:LEGACY_CHANNEL,...legacy,...legacyCredentials()});
-    if(new Set(result.map(c=>`${c.bin}:${c.number}`)).size!==result.length)throw new ServiceUnavailableException("Trùng tài khoản cấu hình payOS. Liên hệ quản trị.");
+    if(new Set(result.map(c=>`${c.bin}:${c.number}`)).size!==result.length)throw new ServiceUnavailableException("Trùng tài khoản payOS giữa Railway và cấu hình POS. Giữ PAYOS_POS_BANK_ACCOUNT là tài khoản gốc của bộ PAYOS_CLIENT_ID hiện tại; các tài khoản mới chỉ thêm trong POS.");
     return result;
   }
   async listChannels(){
@@ -184,8 +185,20 @@ export class PosPayosService {
       const data=await this.request(r,"/v2/payment-requests",{...fields,expiredAt:r.expiresAt,signature:signature(fields,(await this.credentials(r)).secret)});
       if(Number(data.orderCode)!==code||Number(data.amount)!==r.amount||data.currency!=="VND")throw new ServiceUnavailableException("Yêu cầu payOS không khớp.");
       const linkId=this.link(data.paymentLinkId),url=new URL(String(data.checkoutUrl||""));if(url.origin!=="https://pay.payos.vn"||url.username||url.password)throw new ServiceUnavailableException("URL payOS không hợp lệ.");
-      const bankVerified=String(data.bin)===r.bankBin&&String(data.accountNumber||"").replace(/\s/g,"")===r.accountNumber;
-      await this.patch(code,l=>{if(l.linkId&&l.linkId!==linkId)throw new ServiceUnavailableException("Mã link không khớp.");return {...l,linkId,bankVerified,description:String(data.description||fields.description),checkoutUrl:url.toString(),...(!bankVerified?{review:"Tài khoản nhận tiền payOS không khớp tài khoản QR POS. Không chuyển tiền."}:{})};});
+      // request() has verified the HMAC of the full response using the pinned channel.
+      // addChannel() only activates a DB channel after confirm-webhook returns the exact
+      // configured settlement account. This also holds for DB channels enrolled by the previous version.
+      // BIDV VietQR Pro returns a per-payment virtual account, not that settlement account.
+      // Never relax the exact-match rule for the legacy environment channel or an unverified bank.
+      const qrAccountNumber=String(data.accountNumber||"").trim();
+      const qrAccountName=String(data.accountName||"").trim();
+      const bankMatches=String(data.bin)===r.bankBin;
+      const exact=qrAccountNumber.replace(/\s/g,"")===r.accountNumber;
+      const virtualAccount=bankMatches&&!exact&&r.bankBin==="970418"&&
+        !!r.channelId&&r.channelId!==LEGACY_CHANNEL&&r.channelId===channelId(r.bankBin,r.accountNumber)&&
+        /^[A-Za-z0-9-]{4,64}$/.test(qrAccountNumber);
+      const bankVerified=bankMatches&&(exact||virtualAccount)&&!!qrAccountName&&qrAccountName.length<=256;
+      await this.patch(code,l=>{if(l.linkId&&l.linkId!==linkId)throw new ServiceUnavailableException("Mã link không khớp.");return {...l,linkId,bankVerified,description:String(data.description||fields.description),checkoutUrl:url.toString(),...(bankVerified?{qrAccountNumber,qrAccountName,virtualAccount}:{review:"Tài khoản nhận tiền payOS không khớp tài khoản QR POS. Không chuyển tiền."})};});
       if(bankVerified&&typeof data.qrCode==="string"&&data.qrCode.length>0&&data.qrCode.length<=4096){const qrUrl=await qr.toDataURL(data.qrCode,{width:360,margin:3,errorCorrectionLevel:"M"});await this.patch(code,l=>({...l,qrUrl}));}
     }catch{try{await this.sync(code);}catch{/* Keep the same code for retry. Never generate another QR. */}}
   }
@@ -211,5 +224,5 @@ export class PosPayosService {
   async lockForFinalization(tx:any,code:number,staffId:string){const active=await this.lockActive(tx,staffId);await tx.$queryRaw`SELECT "key" FROM "SystemSetting" WHERE "key" = ${PREFIX+code} FOR UPDATE`;const r=await this.own(code,staffId,tx);if(r.orderId)return r;if(active!==code||r.review||!r.bankVerified||!r.verifiedAt||r.amountPaid!==r.amount||r.providerStatus!=="PAID")throw new BadRequestException("payOS chưa xác nhận đủ tiền.");return r;}
   async consume(tx:any,r:PosPayosRecord,order:any){await tx.systemSetting.update({where:{key:PREFIX+r.code},data:{value:{...r,orderId:String(order.id),orderCode:String(order.orderCode)} as any}});}
   async markFinanceSynced(tx:any,r:PosPayosRecord){await tx.systemSetting.update({where:{key:PREFIX+r.code},data:{value:{...r,financeSynced:true} as any}});}
-  view(r:PosPayosRecord){const state=r.orderId?(r.financeSynced?"COMPLETED":"SAVED_PENDING_FINANCE"):r.amountPaid===0&&["CANCELLED","EXPIRED"].includes(r.providerStatus||"")?"CLOSED":r.review||r.amountPaid>0&&!r.bankVerified?"REVIEW":r.verifiedAt?"PAID":r.amountPaid>0?"PARTIAL":r.expiresAt<=Date.now()/1000?"EXPIRED_PENDING":r.linkId&&r.bankVerified?"PENDING":"LINK_UNAVAILABLE";const show=r.bankVerified&&r.expiresAt>Date.now()/1000&&state==="PENDING";return {receipt:r.receipt||null,code:r.code,branchId:r.branchId,amount:r.amount,total:r.total,amountPaid:r.amountPaid,state,sourceName:r.sourceName,customerName:String(r.payload?.customerName||""),itemCount:Array.isArray(r.payload?.items)?r.payload.items.reduce((n:number,i:any)=>n+Number(i.qty),0):0,otherPayments:(r.payload?.payments||[]).filter((_:any,i:number)=>i!==r.paymentIndex).map((p:any)=>({amount:p.amount,sourceId:p.paymentSourceId})),qrUrl:show?r.qrUrl||null:null,checkoutUrl:show?r.checkoutUrl||null:null,description:r.description||null,accountNumber:r.accountNumber,accountName:r.accountName,review:r.review||(r.amountPaid>0&&!r.bankVerified?"Có tiền về nhưng chưa xác minh tài khoản nhận. Cần quản lý đối soát.":null),orderId:r.orderId||null,orderCode:r.orderCode||null};}
+  view(r:PosPayosRecord){const state=r.orderId?(r.financeSynced?"COMPLETED":"SAVED_PENDING_FINANCE"):r.amountPaid===0&&["CANCELLED","EXPIRED"].includes(r.providerStatus||"")?"CLOSED":r.review||r.amountPaid>0&&!r.bankVerified?"REVIEW":r.verifiedAt?"PAID":r.amountPaid>0?"PARTIAL":r.expiresAt<=Date.now()/1000?"EXPIRED_PENDING":r.linkId&&r.bankVerified?"PENDING":"LINK_UNAVAILABLE";const show=r.bankVerified&&r.expiresAt>Date.now()/1000&&state==="PENDING";return {receipt:r.receipt||null,code:r.code,branchId:r.branchId,amount:r.amount,total:r.total,amountPaid:r.amountPaid,state,sourceName:r.sourceName,customerName:String(r.payload?.customerName||""),itemCount:Array.isArray(r.payload?.items)?r.payload.items.reduce((n:number,i:any)=>n+Number(i.qty),0):0,otherPayments:(r.payload?.payments||[]).filter((_:any,i:number)=>i!==r.paymentIndex).map((p:any)=>({amount:p.amount,sourceId:p.paymentSourceId})),qrUrl:show?r.qrUrl||null:null,checkoutUrl:show?r.checkoutUrl||null:null,description:r.description||null,accountNumber:r.bankVerified?(r.qrAccountNumber||r.accountNumber):r.accountNumber,accountName:r.bankVerified?(r.qrAccountName||r.accountName):r.accountName,virtualAccount:r.virtualAccount===true,review:r.review||(r.amountPaid>0&&!r.bankVerified?"Có tiền về nhưng chưa xác minh tài khoản nhận. Cần quản lý đối soát.":null),orderId:r.orderId||null,orderCode:r.orderCode||null};}
 }
