@@ -137,17 +137,21 @@ export class PayosService {
     return {paid,providerStatus,expected:rec.amount};
   }
   async webhook(body:any){
-    const {secret}=this.credentials();
-    const data=body?.data;
-    if(!data||typeof data!=="object"||Array.isArray(data)||!equal(String(body?.signature||""),paymentSignature(data,secret)))throw new BadRequestException("Chữ ký payOS không hợp lệ.");
-    const code=Number(data.orderCode);
-    // payOS sends a signed sample during webhook registration; acknowledge unknown orders without changes.
-    if(!Number.isSafeInteger(code))return {success:true};
-    if(body.success!==true||body.code!=="00"||data.code!=="00"||data.currency!=="VND"||!Number.isSafeInteger(Number(data.amount))||Number(data.amount)<=0)return {success:true};
-    if(!await this.record(code)){
-      await new PosPayosService(this.prisma).signedWebhook(data);
-      return {success:true};
+    const data=body?.data,sig=String(body?.signature||"");
+    if(!data||typeof data!=="object"||Array.isArray(data)||!/^[a-f0-9]{64}$/i.test(sig))throw new BadRequestException("Chữ ký payOS không hợp lệ.");
+    const code=Number(data.orderCode),web=Number.isSafeInteger(code)&&await this.record(code);
+    const posService=new PosPayosService(this.prisma);
+    const pos=!web&&Number.isSafeInteger(code)?await posService.get(code):null;
+    // Known orders only accept their own channel signature. Unknown codes are registration samples or unrelated transfers.
+    let valid=false;
+    if(pos){valid=await posService.verifyRecordWebhook(pos,data,sig);}
+    else {
+      try{valid=equal(sig,paymentSignature(data,this.credentials().secret));}catch(error){if(web)throw error;}
+      if(!web&&!valid)valid=await posService.verifyUnknownWebhook(data,sig);
     }
+    if(!valid)throw new BadRequestException("Chữ ký payOS không hợp lệ.");
+    if(!Number.isSafeInteger(code)||body.success!==true||body.code!=="00"||data.code!=="00"||data.currency!=="VND"||!Number.isSafeInteger(Number(data.amount))||Number(data.amount)<=0)return {success:true};
+    if(!web){if(pos)await posService.signedWebhook(data);return {success:true};}
     // Do not count webhook amounts directly. Fetch verified cumulative paid amount, including split/replayed events.
     const result=await this.sync(code,this.linkId(data.paymentLinkId));
     // If the authoritative read lags behind the signed event, request a provider retry.

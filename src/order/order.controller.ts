@@ -211,6 +211,21 @@ export class OrderController {
     return this.orderService.savePosBankAccounts(body);
   }
 
+  private assertPayosAdmin(user:any) {
+    const roles=[user?.role,...(Array.isArray(user?.roles)?user.roles:[])].map(r=>String(r||"").toLowerCase());
+    if(!roles.some(r=>r==="owner"||r==="admin"))throw new ForbiddenException("Chỉ Owner/Admin được cấu hình kênh payOS.");
+  }
+
+  @Get("pos-payos/channels")
+  @Header("Cache-Control", "no-store, private")
+  @RequirePermissions("settings.edit")
+  posPayosChannels(@Req() req: Request & {user?:any}) { this.assertPayosAdmin(req.user);return this.orderService.posPayosChannels(); }
+
+  @Post("pos-payos/channels")
+  @Header("Cache-Control", "no-store, private")
+  @RequirePermissions("settings.edit")
+  posPayosAddChannel(@Body() body:any,@Req() req: Request & {user?:any}) { this.assertPayosAdmin(req.user);return this.orderService.posPayosAddChannel(body); }
+
   @Get("pos-payos/active")
   @Header("Cache-Control", "no-store, private")
   @RequirePermissions("orders.create")

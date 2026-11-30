@@ -63,7 +63,7 @@ export class PaymentSourcesService {
     await this.prisma.$transaction(async (tx: any) => {
       await tx.$executeRawUnsafe(`DELETE FROM "PosPaymentRule"`);
       for (const r of items) {
-        await tx.$executeRawUnsafe(`INSERT INTO "PosPaymentRule" ("id", "branchId", "kind", "operator", "threshold", "paymentSourceId", "qrAccountId", "priority", "enabled") VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`, r.id, r.branchId, r.kind, r.operator, r.threshold, r.paymentSourceId, r.qrAccountId, r.priority, r.enabled);
+        await tx.$executeRawUnsafe(`INSERT INTO "PosPaymentRule" ("id", "branchId", "kind", "operator", "threshold", "paymentSourceId", "qrAccountId", "priority", "enabled", "createdAt", "updatedAt") VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NOW(),NOW())`, r.id, r.branchId, r.kind, r.operator, r.threshold, r.paymentSourceId, r.qrAccountId, r.priority, r.enabled);
       }
     });
     return this.getPosRules(user);
