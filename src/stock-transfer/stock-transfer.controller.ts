@@ -12,6 +12,8 @@ import {
   UseGuards,
 } from "@nestjs/common";
 
+import { IsOptional, Matches } from "class-validator";
+
 import { JwtGuard } from "../auth/jwt.guard";
 import { PermissionGuard } from "../auth/guards/permission.guard";
 import { RequirePermissions } from "../auth/decorators/require-permissions.decorator";
@@ -22,6 +24,17 @@ import { ListStockTransfersDto } from "./dto/list-stock-transfers.dto";
 import { UpdateStockTransferStatusDto } from "./dto/update-stock-transfer-status.dto";
 import { CreateSelectedOutboundSuggestionsDto } from "./dto/create-selected-outbound-suggestions.dto";
 import { UpdateAutoRebalanceConfigDto } from "./dto/update-auto-rebalance-config.dto";
+
+// Keep the existing query DTO validations, and explicitly whitelist date filters.
+class StockTransferDateListDto extends ListStockTransfersDto {
+  @IsOptional()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/)
+  dateFrom?: string;
+
+  @IsOptional()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/)
+  dateTo?: string;
+}
 
 @UseGuards(JwtGuard, PermissionGuard)
 @Controller("stock-transfers")
@@ -118,7 +131,7 @@ export class StockTransferController {
 
   @Get()
   @RequirePermissions("stock_transfer.view")
-  async list(@Query() query: ListStockTransfersDto) {
+  async list(@Query() query: StockTransferDateListDto) {
     return this.stockTransferService.list(query);
   }
 

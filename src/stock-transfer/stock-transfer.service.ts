@@ -614,8 +614,34 @@ async handleAutoRebalanceCron() {
     };
   }
 
-  async list(dto: ListStockTransfersDto) {
+  private parseTransferListDate(value: string) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+      throw new BadRequestException("Ngày tạo phiếu không hợp lệ (YYYY-MM-DD)");
+    }
+    const date = new Date(`${value}T00:00:00+07:00`);
+    if (!Number.isFinite(date.getTime()) || this.getDateKey(date) !== value) {
+      throw new BadRequestException("Ngày tạo phiếu không hợp lệ");
+    }
+    return date;
+  }
+
+  async list(dto: ListStockTransfersDto & { dateFrom?: string; dateTo?: string }) {
     const andConditions: Prisma.StockTransferWhereInput[] = [];
+
+    const from = dto.dateFrom ? this.parseTransferListDate(dto.dateFrom) : undefined;
+    const to = dto.dateTo ? this.parseTransferListDate(dto.dateTo) : undefined;
+    if (from && to && from.getTime() > to.getTime()) {
+      throw new BadRequestException("Từ ngày không được lớn hơn đến ngày");
+    }
+    if (from || to) {
+      andConditions.push({
+        createdAt: {
+          ...(from ? { gte: from } : {}),
+          ...(to ? { lt: new Date(to.getTime() + 86400000) } : {}),
+        },
+      });
+    }
+
 
     if (dto.direction) {
       andConditions.push({ direction: dto.direction });
@@ -660,41 +686,43 @@ async handleAutoRebalanceCron() {
     const where: Prisma.StockTransferWhereInput =
       andConditions.length > 0 ? { AND: andConditions } : {};
 
+    // Preserve the existing array response. No fixed 100-transfer ceiling.
+    // Fetch compact item data in one relational query, not one HTTP request per transfer.
     const rows = await this.prisma.stockTransfer.findMany({
       where,
       include: {
-        items: false,
+        items: {
+          select: {
+            id: true,
+            variantId: true,
+            sku: true,
+            productName: true,
+            color: true,
+            size: true,
+            qty: true,
+            variant: {
+              select: { sku: true, color: true, size: true, product: true },
+            },
+          },
+          orderBy: { createdAt: "asc" },
+        },
         fromBranch: true,
         toBranch: true,
       },
-      orderBy: { createdAt: "desc" },
-      take: 100,
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
     });
 
-    const transferIds = rows.map((row) => row.id);
-
-    const groupedItems =
-      transferIds.length > 0
-        ? await this.prisma.stockTransferItem.groupBy({
-            by: ["transferId"],
-            where: { transferId: { in: transferIds } },
-            _count: { _all: true },
-            _sum: { qty: true },
-          })
-        : [];
-
-    const itemStats = new Map(
-      groupedItems.map((item) => [
-        item.transferId,
-        {
-          totalLines: item._count._all,
-          totalQty: item._sum.qty ?? 0,
-        },
-      ])
-    );
-
     return rows.map((row) => {
-      const stats = itemStats.get(row.id);
+      const items = row.items.map((item) => ({
+        id: item.id,
+        variantId: item.variantId,
+        sku: item.sku || item.variant?.sku || null,
+        productName: item.productName || item.variant?.product?.name || null,
+        color: item.color || item.variant?.color || null,
+        size: item.size || item.variant?.size || null,
+        qty: item.qty,
+        categoryName: this.getProductCategoryNames(item.variant?.product)[0] || null,
+      }));
 
       return {
         id: row.id,
@@ -717,9 +745,9 @@ async handleAutoRebalanceCron() {
         completedAt: row.completedAt,
         createdAt: row.createdAt,
         updatedAt: row.updatedAt,
-        totalLines: stats?.totalLines ?? 0,
-        totalQty: stats?.totalQty ?? 0,
-        items: [],
+        totalLines: items.length,
+        totalQty: items.reduce((sum, item) => sum + item.qty, 0),
+        items,
       };
     });
   }
