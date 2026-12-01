@@ -1,0 +1,22 @@
+// Shared contract for Hero panel. Keep copies in API, Operations and storefront identical.
+export type HeroBlock = {id:string; title:string; imageUrl:string; link:string; collectionSlug:string; ratio:string; span:number; newRow:boolean; enabled:boolean; action:"DEFAULT"|"LINK"|"EXPLORE"};
+export type HeroPanelConfig = {enabled:boolean; mode:"BLOCKS"|"PINTEREST"; background:"TRANSPARENT"|"THEME"|"WHITE"|"CUSTOM"; color:string; opacity:number; textColor:string; width:number; position:"TOP"|"CENTER"|"BOTTOM"; inset:number; gap:number; padding:number; radius:number; imageRadius:number; fontSize:number; columns:number; productColumns:number; initialCount:number; defaultBlockId:string; showName:boolean; showPrice:boolean; mobileEnabled:boolean; mobileColumns:number; mobileProductColumns:number; mobileHeight:number; blocks:HeroBlock[]};
+const record=(v:unknown):Record<string,unknown>=>v && typeof v==="object" && !Array.isArray(v)?v as Record<string,unknown>:{};
+const str=(v:unknown,max=500)=>typeof v==="string"?v.trim().slice(0,max):"";
+function num(v:unknown, fallback:number,min:number,max:number){ const n=typeof v==="number" || (typeof v==="string"&&v.trim())?Number(v):NaN; return Number.isFinite(n)?Math.max(min,Math.min(max,Math.round(n))):fallback; }
+function color(v:unknown,fallback:string){const s=str(v,7);return /^#[0-9a-f]{6}$/i.test(s)?s:fallback;}
+export function heroLink(value:unknown){ const s=str(value,2048);return /^\/(?![/\\])[^\\\s]*$/.test(s)||/^https?:\/\/[^\s]+$/i.test(s)?s:""; }
+export function heroSlug(value:unknown){const s=str(value,180).toLowerCase();return /^[\p{L}\p{N}]+(?:[-_][\p{L}\p{N}]+)*$/u.test(s)?s:"";}
+export function heroRatio(value:unknown){const s=str(value,20);const m=/^(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)$/.exec(s);if(!m)return "1:1";const a=Number(m[1]),b=Number(m[2]);return a>0&&b>0&&a/b>=.2&&a/b<=5?`${a}:${b}`:"1:1";}
+export function normalizeHeroPanel(value:unknown):HeroPanelConfig{
+ const x=record(value); const columns=num(x.columns,2,1,6);const ids=new Set<string>();
+ const blocks:HeroBlock[]=[];
+ for(const [i,raw] of (Array.isArray(x.blocks)?x.blocks.slice(0,40):[]).entries()){
+  const b=record(raw);let id=str(b.id,100)||`hero-${i}`;while(ids.has(id))id+=`-${i}`;ids.add(id);
+  blocks.push({id,title:str(b.title,120),imageUrl:heroLink(b.imageUrl),link:heroLink(b.link),collectionSlug:heroSlug(b.collectionSlug),ratio:heroRatio(b.ratio),span:num(b.span,1,1,6),newRow:b.newRow===true,enabled:b.enabled!==false,action:b.action==="LINK"?"LINK":b.action==="EXPLORE"?"EXPLORE":"DEFAULT"});
+ }
+ return {enabled:x.enabled===true,mode:x.mode==="PINTEREST"?"PINTEREST":"BLOCKS",background:x.background==="THEME"||x.background==="WHITE"||x.background==="CUSTOM"?x.background:"TRANSPARENT",color:color(x.color,"#F4EFE7"),opacity:num(x.opacity,100,0,100),textColor:color(x.textColor,"#FFFFFF"),width:num(x.width,33,15,65),position:x.position==="TOP"||x.position==="BOTTOM"?x.position:"CENTER",inset:num(x.inset,24,0,100),gap:num(x.gap,8,0,32),padding:num(x.padding,8,0,48),radius:num(x.radius,0,0,40),imageRadius:num(x.imageRadius,6,0,40),fontSize:num(x.fontSize,12,8,24),columns,productColumns:num(x.productColumns,3,2,4),initialCount:num(x.initialCount,12,4,40),defaultBlockId:str(x.defaultBlockId,100),showName:x.showName!==false,showPrice:x.showPrice===true,mobileEnabled:x.mobileEnabled===true,mobileColumns:num(x.mobileColumns,2,1,4),mobileProductColumns:num(x.mobileProductColumns,2,1,3),mobileHeight:num(x.mobileHeight,320,160,650),blocks};
+}
+export function heroBackground(c:HeroPanelConfig,theme:string){if(c.background==="TRANSPARENT")return "transparent";const hex=c.background==="WHITE"?"#FFFFFF":c.background==="THEME"?color(theme,"#F4EFE7"):c.color;return `${hex}${Math.round(c.opacity*255/100).toString(16).padStart(2,"0")}`;}
+export function heroRows(blocks:HeroBlock[],columns:number){const rows:HeroBlock[][]=[];let used=0;for(const block of blocks.filter(b=>b.enabled)){const span=Math.min(columns,block.span);if(!rows.length||block.newRow||used+span>columns){rows.push([]);used=0;}rows[rows.length-1].push({...block,span});used+=span;}return rows;}
+export function heroAction(c:HeroPanelConfig,b:HeroBlock){return b.action==="EXPLORE"|| (b.action==="DEFAULT"&&c.mode==="PINTEREST") ? (b.collectionSlug?"EXPLORE":"LINK") : "LINK";}

@@ -2,13 +2,40 @@ import {
   BadRequestException,
   Injectable,
   NotFoundException,
+  Logger,
+  type OnModuleInit,
+  type OnModuleDestroy,
 } from "@nestjs/common";
 import { ProductStatus, VariantStatus, WebsitePublishStatus } from "@prisma/client";
 import type { Prisma } from "@prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
 
 @Injectable()
-export class WebsiteCatalogService {
+export class WebsiteCatalogService implements OnModuleInit, OnModuleDestroy {
+  private readonly logger = new Logger(WebsiteCatalogService.name);
+  private publishTimer?: ReturnType<typeof setInterval>;
+  private publishJob?: Promise<void>;
+  private lastPublishCheck=0;
+  onModuleInit() {
+    const tick=()=>{void this.publishDue().catch(error=>this.logger.error("Scheduled website publication failed", error instanceof Error?error.stack:String(error)));};
+    tick(); this.publishTimer=setInterval(tick,30_000); this.publishTimer.unref?.();
+  }
+  onModuleDestroy(){if(this.publishTimer)clearInterval(this.publishTimer);}
+  private publishDue():Promise<void>{
+    if(this.publishJob)return this.publishJob;
+    if(Date.now()-this.lastPublishCheck<2000)return Promise.resolve();
+    const now=new Date();
+    // A single conditional UPDATE prevents double publishing with multiple API replicas.
+    this.publishJob=this.prisma.websiteProduct.updateMany({where:{status:WebsitePublishStatus.SCHEDULED,scheduledAt:{lte:now}},data:{status:WebsitePublishStatus.PUBLISHED,publishedAt:now,scheduledAt:null}}).then(()=>{this.lastPublishCheck=Date.now();}).finally(()=>{this.publishJob=undefined;});
+    return this.publishJob;
+  }
+  private scheduleDate(status:WebsitePublishStatus,value:unknown){
+    if(status!==WebsitePublishStatus.SCHEDULED)return null;
+    const parsed=value instanceof Date?value:typeof value==="string"&&/(Z|[+-]\d{2}:\d{2})$/i.test(value)?new Date(value):null;
+    if(!parsed||!Number.isFinite(parsed.getTime())||parsed.getTime()<=Date.now())throw new BadRequestException("Thời gian lên lịch phải ở tương lai, có múi giờ hợp lệ.");
+    return parsed;
+  }
+
   constructor(private readonly prisma: PrismaService) {}
 
   private text(value: unknown) {
@@ -89,6 +116,7 @@ export class WebsiteCatalogService {
 
   private status(value: unknown): WebsitePublishStatus {
     const status = this.text(value).toUpperCase();
+    if (status === "SCHEDULED") return WebsitePublishStatus.SCHEDULED;
     if (status === "PUBLISHED") return WebsitePublishStatus.PUBLISHED;
     if (status === "ARCHIVED") return WebsitePublishStatus.ARCHIVED;
     return WebsitePublishStatus.DRAFT;
@@ -165,11 +193,12 @@ export class WebsiteCatalogService {
   }
 
   async list(params: { q?: string; status?: string }) {
+    await this.publishDue();
     const q = this.text(params.q);
     const status = this.text(params.status).toUpperCase();
     return this.prisma.websiteProduct.findMany({
       where: {
-        ...(status && ["DRAFT", "PUBLISHED", "ARCHIVED"].includes(status)
+        ...(status && ["DRAFT", "PUBLISHED", "ARCHIVED", "SCHEDULED"].includes(status)
           ? { status: status as WebsitePublishStatus }
           : {}),
         ...(q
@@ -190,6 +219,7 @@ export class WebsiteCatalogService {
   }
 
   async get(id: string) {
+    await this.publishDue();
     const row = await this.prisma.websiteProduct.findUnique({
       where: { id },
       include: this.include(),
@@ -214,6 +244,7 @@ export class WebsiteCatalogService {
     const baseSlug = this.slugify(body?.slug) || this.automaticSlug(titleVi, color.label, product.slug);
 
     const nextStatus = this.status(body?.status);
+    const scheduledAt=this.scheduleDate(nextStatus,body?.scheduledAt);
     const images = this.normalizeImages(body?.images);
 
     return this.withUniqueSlug(baseSlug, productId, colorKey, undefined, slug => this.prisma.websiteProduct.create({
@@ -222,6 +253,7 @@ export class WebsiteCatalogService {
         colorKey,
         slug,
         status: nextStatus,
+        scheduledAt,
         marketVn: body?.marketVn !== false,
         marketInternational: body?.marketInternational === true,
         featured: body?.featured === true,
@@ -253,6 +285,7 @@ export class WebsiteCatalogService {
     if (!current) throw new NotFoundException("Không tìm thấy sản phẩm website.");
 
     const nextStatus = this.status(body?.status ?? current.status);
+    const scheduledAt=this.scheduleDate(nextStatus,body?.scheduledAt === undefined ? current.scheduledAt : body.scheduledAt);
     const images = this.normalizeImages(body?.images);
     const replaceImages = Array.isArray(body?.images);
     const titleVi = this.text(body?.titleVi) || current.titleVi;
@@ -280,6 +313,7 @@ export class WebsiteCatalogService {
           slug,
           colorKey,
           status: nextStatus,
+          scheduledAt,
           marketVn: body?.marketVn === undefined ? current.marketVn : body.marketVn === true,
           marketInternational:
             body?.marketInternational === undefined
@@ -352,6 +386,7 @@ export class WebsiteCatalogService {
   }
 
   async publicList(market: "VN" | "INTERNATIONAL" = "VN") {
+    await this.publishDue();
     const branchId = this.text(process.env.STOREFRONT_VN_BRANCH_ID);
     const rows = await this.prisma.websiteProduct.findMany({
       where: {
@@ -408,6 +443,7 @@ export class WebsiteCatalogService {
           ? row.websiteCategorySlugs
           : [],
         featured: row.featured,
+        publishedAt: row.publishedAt,
         variants: variants.map((v) => ({
           id: v.id,
           sku: v.sku,

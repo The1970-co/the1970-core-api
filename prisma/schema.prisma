@@ -4089,6 +4089,7 @@ enum WebsitePublishStatus {
   DRAFT
   PUBLISHED
   ARCHIVED
+  SCHEDULED
 }
 
 model WebsiteProduct {
@@ -4121,6 +4122,7 @@ model WebsiteProduct {
   seoDescriptionEn String?
 
   publishedAt DateTime?
+  scheduledAt DateTime?
   createdAt   DateTime  @default(now())
   updatedAt   DateTime  @updatedAt
 
@@ -4128,6 +4130,7 @@ model WebsiteProduct {
   images  WebsiteProductImage[]
 
   @@index([status])
+  @@index([status, scheduledAt])
   @@index([marketVn, status])
   @@index([marketInternational, status])
   @@index([featured, sortOrder])

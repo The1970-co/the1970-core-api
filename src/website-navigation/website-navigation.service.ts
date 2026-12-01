@@ -1,3 +1,4 @@
+import { normalizeHeroPanel } from "./hero-panel";
 import { Injectable } from "@nestjs/common";
 import type { Prisma } from "@prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
@@ -62,6 +63,7 @@ export class WebsiteNavigationService {
 
     const rawBackground = this.text(settingsSource.siteBackgroundColor);
     const settings = {
+      heroPanel: normalizeHeroPanel(settingsSource.heroPanel),
       siteBackgroundColor: /^#[0-9a-f]{6}$/i.test(rawBackground)
         ? rawBackground.toUpperCase()
         : DEFAULT_SETTINGS.siteBackgroundColor,
