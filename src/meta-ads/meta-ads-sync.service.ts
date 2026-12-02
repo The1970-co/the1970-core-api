@@ -1124,8 +1124,39 @@ export class MetaAdsSyncService {
     };
   }
 
-  async getLiveAdsForAutopilot(limit = 500, includeInactive = false) {
-    const requested = Math.min(Math.max(Number(limit || 500), 1), 500);
+  // Manager scope is read-only and separate from the operational Auto Scale/Pause list.
+  async getManagerAdsForAutopilot(range: { since: Date; until: Date; sinceYmd: string; untilYmd: string }) {
+    const accountId = this.normalizeAccountId(this.defaultAdAccountId);
+    const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Ho_Chi_Minh', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+    const includesToday = range.sinceYmd <= today && today <= range.untilYmd;
+    const [delivery, logs, active] = await Promise.all([
+      this.graphList<any>(`/${accountId}/insights`, {
+        level: 'ad', fields: 'ad_id,impressions,spend',
+        time_range: JSON.stringify({ since: range.sinceYmd, until: range.untilYmd }), limit: '100',
+      }, 50),
+      (this.prisma as any).metaSyncLog.findMany({
+        where: { syncType: 'META_AUTOPILOT_AD_STATUS_ACTION', status: 'SUCCESS', startedAt: { gte: range.since, lte: range.until } },
+        select: { errorJson: true },
+      }),
+      includesToday ? this.getLiveAdsForAutopilot(500) : Promise.resolve([]),
+    ]);
+    const ids = new Set<string>();
+    for (const row of delivery || []) {
+      if (this.n(row.impressions) > 0 || this.n(row.spend) > 0) ids.add(String(row.ad_id || ''));
+    }
+    for (const log of logs || []) {
+      const event = log.errorJson || {};
+      if (String(event.level || 'ad') === 'ad' && String(event.action || '').toUpperCase() === 'PAUSED') ids.add(String(event.metaAdId || ''));
+    }
+    const byId = new Map<string, any>((active || []).map((row: any) => [String(row.metaAdId || row.id), row]));
+    const missing = Array.from(ids).filter(id => /^\d+$/.test(id) && !byId.has(id));
+    const historical = missing.length ? await this.getLiveAdsForAutopilot(missing.length, true, missing) : [];
+    for (const row of historical) byId.set(String(row.metaAdId || row.id), row);
+    return Array.from(byId.values());
+  }
+
+  async getLiveAdsForAutopilot(limit = 500, includeInactive = false, targetIds?: string[]) {
+    const requested = targetIds ? targetIds.length : Math.min(Math.max(Number(limit || 500), 1), 500);
     const now = Date.now();
 
     // Cache 60s + share request đang chạy để web/mobile/control-center/inventory
@@ -1142,13 +1173,25 @@ export class MetaAdsSyncService {
       const accountId = this.normalizeAccountId(this.defaultAdAccountId);
 
       // Vận hành tự động chỉ lấy active; chế độ quản lý lấy cả ads đã dừng.
-      const ads = await this.graphList<any>(`/${accountId}/ads`, {
-        fields: 'id,name,campaign_id,adset_id,status,effective_status,configured_status,created_time,updated_time,creative{id,thumbnail_url,image_url}',
-        ...(includeInactive ? {} : { filtering: JSON.stringify([
-          { field: 'effective_status', operator: 'IN', value: ['ACTIVE'] },
-        ]) }),
-        limit: '100',
-      }, 5);
+      const adFields = 'id,name,campaign_id,adset_id,status,effective_status,configured_status,created_time,updated_time,creative{id,thumbnail_url,image_url}';
+      let ads: any[] = [];
+      if (targetIds) {
+        // Only hydrate ads with delivery or an actual pause event in the selected period.
+        for (let i = 0; i < targetIds.length; i += 40) {
+          const batch = await this.graphGet<Record<string, any>>('/', { ids: targetIds.slice(i, i + 40).join(','), fields: adFields });
+          for (const value of Object.values(batch || {})) {
+            if (value?.id && !value.error) ads.push(value);
+          }
+        }
+      } else {
+        ads = await this.graphList<any>(`/${accountId}/ads`, {
+          fields: adFields,
+          ...(includeInactive ? {} : { filtering: JSON.stringify([
+            { field: 'effective_status', operator: 'IN', value: ['ACTIVE'] },
+          ]) }),
+          limit: '100',
+        }, 5);
+      }
 
       const activeAds = (ads || [])
         .filter((row: any) => includeInactive ||
@@ -1323,7 +1366,7 @@ export class MetaAdsSyncService {
           manualProductCode: manualMapping?.productCode || null,
           manualColor: manualMapping?.color || null,
           manualMapping,
-          source: includeInactive ? 'META_ALL_ADS' : 'META_ACTIVE_BULK',
+          source: targetIds ? 'META_PERIOD_ADS' : includeInactive ? 'META_ALL_ADS' : 'META_ACTIVE_BULK',
         };
       });
 
@@ -1367,7 +1410,7 @@ export class MetaAdsSyncService {
       this.logger.log(
         `[META_AUTOPILOT_LIVE_ADS] account=${accountId} source=META_ACTIVE_BULK rawActive=${rows.length} operational=${operationalRows.length} adsets=${adSetIds.length} campaigns=${campaignIds.length} structureBatched=true delivery=today cacheTtlSec=60`,
       );
-      return includeInactive ? rows.filter((row: any) => Boolean(row.thumbnailUrl || row.liveThumbnailUrl)) : operationalRows;
+      return targetIds ? rows : includeInactive ? rows.filter((row: any) => Boolean(row.thumbnailUrl || row.liveThumbnailUrl)) : operationalRows;
     })();
 
     if (!includeInactive) this.autopilotActiveAdsInFlight = request;

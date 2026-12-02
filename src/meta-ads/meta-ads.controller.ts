@@ -214,7 +214,13 @@ export class MetaAdsController {
   }
 
   @Get('autopilot/live-ads')
-  getAutopilotLiveAds(@Query('limit') limit?: string, @Query('includeInactive') includeInactive?: string) {
+  getAutopilotLiveAds(@Query('limit') limit?: string, @Query('includeInactive') includeInactive?: string, @Query('managerRange') managerRange?: string) {
+    if (managerRange && ['today', 'yesterday', '7d', '30d'].includes(managerRange)) {
+      const today = hcmYmd(new Date());
+      const end = managerRange === 'yesterday' ? addDays(today, -1) : today;
+      const start = addDays(end, managerRange === '7d' ? -6 : managerRange === '30d' ? -29 : 0);
+      return this.metaAdsSyncService.getManagerAdsForAutopilot(parseDateRange({ fromDate: start, toDate: end }));
+    }
     return this.metaAdsSyncService.getLiveAdsForAutopilot(Number(limit || 500), includeInactive === 'true');
   }
 
