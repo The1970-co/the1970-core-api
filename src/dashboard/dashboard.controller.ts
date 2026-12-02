@@ -6,6 +6,11 @@ import { DashboardService } from './dashboard.service';
 export class DashboardController {
   constructor(private readonly dashboardService: DashboardService) {}
 
+  @Get('product-economics')
+  productEconomics(@Query('fromDate') fromDate: string, @Query('toDate') toDate: string) {
+    return this.dashboardService.getProductEconomics(fromDate, toDate);
+  }
+
   @Get('overview')
   overview(
     @Query('branchId') branchId?: string,

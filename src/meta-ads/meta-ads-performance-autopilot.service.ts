@@ -459,7 +459,7 @@ export class MetaAdsPerformanceAutopilotService implements OnModuleInit, OnModul
       : [];
     const scaleStockRows = directSizes.length ? directSizes : groupSizes;
 
-    if (!stock || String(stock?.level || '').toUpperCase() === 'UNMAPPED') {
+    if (!stock || stock?.displayOnly === true || String(stock?.level || '').toUpperCase() === 'UNMAPPED') {
       reasons.push('Chưa match được tồn kho để Auto Scale');
     } else if (!scaleStockRows.length) {
       reasons.push('Chưa có dữ liệu tồn từng size để Auto Scale');
@@ -527,7 +527,7 @@ export class MetaAdsPerformanceAutopilotService implements OnModuleInit, OnModul
       merged.push({ ...(row as AnyRow), metrics: { spend: 0 }, productAttribution: {} });
     }
 
-    const inventoryChecks = await this.inventoryAutopilotService.assessAdsForScale(merged);
+    const inventoryChecks = await this.inventoryAutopilotService.assessAdsForScale(merged, { includeDisplayOnly: true });
     const inventoryByAd = new Map(inventoryChecks.map((x: AnyRow) => [String(x.metaAdId), x]));
 
     const ads = merged.map((row: AnyRow) => {
@@ -581,6 +581,15 @@ export class MetaAdsPerformanceAutopilotService implements OnModuleInit, OnModul
         productName: attr?.productName || null,
         attributionConfidence: n(attr?.confidence),
         allocationMode: attr?.allocationMode || null,
+        // Expose the same assessment to both clients; do not alter eligibility.
+        inventory: stock || null,
+        productAttribution: attr || null,
+        adSetDailyBudget: n(row?.adSetDailyBudget) || null,
+        campaignDailyBudget: n(row?.campaignDailyBudget) || null,
+        currentBudget: n(row?.adSetDailyBudget || row?.campaignDailyBudget || row?.dailyBudget || row?.daily_budget) || null,
+        manualProductCode: row?.manualProductCode || row?.manualMapping?.productCode || null,
+        manualColor: row?.manualColor || row?.manualMapping?.color || null,
+        manualMapping: row?.manualMapping || null,
         sizes: stock?.sizes || [],
         stockSafe: Boolean(stock?.safe),
         stockLevel: stock?.level || 'UNMAPPED',

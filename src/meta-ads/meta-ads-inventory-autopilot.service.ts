@@ -626,7 +626,7 @@ export class MetaAdsInventoryAutopilotService implements OnModuleInit, OnModuleD
     };
   }
 
-  async assessAdsForScale(ads: any[]) {
+  async assessAdsForScale(ads: any[], options: { includeDisplayOnly?: boolean } = {}) {
     const groups = await this.loadInventoryGroups();
     const durableManualByAd = await this.durableManualMappingsByAd(ads);
     const colorCountByProduct = new Map<string, number>();
@@ -652,6 +652,14 @@ export class MetaAdsInventoryAutopilotService implements OnModuleInit, OnModuleD
         const familyGroups = this.productFamilyGroupsForAd(hydratedAd, groups);
         if (familyGroups.length > 1) {
           return this.familyAssessment(metaAdId, familyGroups);
+        }
+        if (familyGroups.length === 1 && options.includeDisplayOnly === true) {
+          // Hiển thị tồn theo mã chính, nhưng không mở quyền auto scale/pause mới.
+          return {
+            ...this.familyAssessment(metaAdId, familyGroups),
+            safe: false,
+            displayOnly: true,
+          };
         }
 
         return {

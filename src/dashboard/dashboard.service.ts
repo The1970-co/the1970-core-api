@@ -1,6 +1,7 @@
-import { Injectable } from "@nestjs/common";
+import { BadRequestException, Injectable } from "@nestjs/common";
 import { PrismaService } from "../prisma/prisma.service";
 import { MetaAdsService } from "../meta-ads/meta-ads.service";
+import { MetaAdsSyncService } from "../meta-ads/meta-ads-sync.service";
 
 type Tone = "safe" | "warning" | "critical";
 
@@ -38,6 +39,7 @@ export class DashboardService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly metaAdsService: MetaAdsService,
+    private readonly metaAdsSyncService: MetaAdsSyncService,
   ) {}
 
   private n(value: any) {
@@ -112,6 +114,102 @@ export class DashboardService {
     return attrs
       ? `${item.productName} - ${attrs}`
       : item.productName || item.sku;
+  }
+
+  // Read-only: use live ad-level spend, never campaign + adset + ad together.
+  async getProductEconomics(fromDate: string, toDate: string) {
+    const validDate = (s: string) => /^\d{4}-\d{2}-\d{2}$/.test(s || '') &&
+      Number.isFinite(Date.parse(s)) && new Date(s).toISOString().slice(0, 10) === s;
+    if (!validDate(fromDate) || !validDate(toDate) || fromDate > toDate) {
+      throw new BadRequestException('Khoảng ngày không hợp lệ');
+    }
+    const code = (s: unknown) => String(s || '').trim().toUpperCase();
+    const family = (s: unknown) => code(s).split(/[-_\s/]+/)[0];
+    const codeTokens = (s: unknown) => code(s).match(/\b[A-Z]{1,8}\s*\d{2,6}\b/g)?.map(x => x.replace(/\s+/g, '')) || [];
+    const variants = await this.prisma.productVariant.findMany({
+      select: { id: true, sku: true, productId: true, costPrice: true,
+        product: { select: { name: true, slug: true } } },
+    });
+    const byCode = new Map<string, Set<string>>();
+    const products = new Map<string, { name: string; codes: Set<string> }>();
+    for (const v of variants) {
+      const key = family(v.sku);
+      if (!products.has(v.productId)) products.set(v.productId, { name: v.product.name, codes: new Set() });
+      if (key) products.get(v.productId)!.codes.add(key);
+      // Exact aliases already used by inventory mapping, plus the SKU family.
+      for (const alias of new Set([key, code(v.sku), code(v.product.slug), ...codeTokens(v.product.slug), ...codeTokens(v.product.name)].filter(Boolean))) {
+        if (!byCode.has(alias)) byCode.set(alias, new Set());
+        byCode.get(alias)!.add(v.productId);
+      }
+    }
+    const catalog = variants.map(v => ({ id: v.id, sku: v.sku, productId: v.productId,
+      productName: v.product.name, costPrice: v.costPrice == null ? null : this.n(v.costPrice) }));
+    const response = { fromDate, toDate, catalog, adsAvailable: false, fetchedAt: new Date().toISOString(),
+      ads: [] as Array<{ productId: string; name: string; code: string; spend: number; ads: number; activeAds: number; knownStatuses: number }>,
+      unallocatedSpend: 0, unallocatedAds: 0, totalSpend: 0,
+      unmatched: [] as Array<{ id: string; name: string; spend: number; reason: string }> };
+    try {
+      const live = await this.metaAdsSyncService.getLiveInsights({ range: 'custom', fromDate, toDate, level: 'ad' });
+      if (!live?.ok || !Array.isArray(live.topAds)) return response;
+      const rows = live.topAds;
+      const ids = [...new Set(rows.map((r: any) => String(r.metaAdId || r.id || '')).filter(Boolean))] as string[];
+      const [dbAds, logs] = await Promise.all([
+        this.prisma.metaAd.findMany({ where: { metaAdId: { in: ids } }, select: { metaAdId: true, rawJson: true } }),
+        this.prisma.metaSyncLog.findMany({ where: { syncType: 'META_ADS_AUTOPILOT_AD_MAPPING', status: 'SUCCESS' },
+          orderBy: { startedAt: 'desc' }, take: 5000, select: { errorJson: true } }),
+      ]);
+      const manual = new Map<string, string>();
+      const idSet = new Set(ids);
+      for (const log of logs) {
+        const x = log.errorJson as any;
+        const id = String(x?.metaAdId || '');
+        if (idSet.has(id) && !manual.has(id) && x?.mapping?.productCode) manual.set(id, code(x.mapping.productCode));
+      }
+      for (const ad of dbAds) {
+        const mapping = (ad.rawJson as any)?._autopilotMapping;
+        if (!manual.has(ad.metaAdId) && mapping?.productCode) manual.set(ad.metaAdId, code(mapping.productCode));
+      }
+      const totals = new Map<string, typeof response.ads[number]>();
+      const seen = new Set<string>();
+      for (const row of rows) {
+        const id = String(row.metaAdId || row.id || '');
+        if (id && seen.has(id)) continue;
+        if (id) seen.add(id);
+        const spend = this.n(row.metrics?.spend);
+        response.totalSpend += spend;
+        const mapped = manual.get(id);
+        // Only exact known family codes, not fuzzy name matches. Multi-product ads stay unallocated.
+        const tokens = codeTokens(row.name);
+        const codes = mapped ? [mapped, family(mapped)] : tokens;
+        const candidates = new Set<string>();
+        for (const k of codes) for (const productId of byCode.get(k) || []) candidates.add(productId);
+        if (!id || candidates.size !== 1) {
+          response.unallocatedSpend += spend;
+          response.unallocatedAds += 1;
+          response.unmatched.push({ id, name: String(row.name || id || 'Ads không tên'), spend,
+            reason: candidates.size > 1 ? 'Nhiều mã sản phẩm' : 'Chưa xác định mã' });
+          continue;
+        }
+        const productId = [...candidates][0];
+        const product = products.get(productId)!;
+        const total = totals.get(productId) || { productId, name: product.name,
+          code: [...product.codes].join(', '), spend: 0, ads: 0, activeAds: 0, knownStatuses: 0 };
+        total.spend += spend;
+        total.ads += 1;
+        const status = String(row.effectiveStatus || row.status || '').toUpperCase();
+        if (status) total.knownStatuses += 1;
+        if (status === 'ACTIVE') total.activeAds += 1;
+        totals.set(productId, total);
+      }
+      response.ads = [...totals.values()];
+      response.adsAvailable = true;
+      response.fetchedAt = new Date().toISOString();
+    } catch (error: any) {
+      console.warn('[Dashboard] Product ads unavailable:', error?.message || error);
+      response.ads = []; response.unmatched = []; response.totalSpend = 0;
+      response.unallocatedSpend = 0; response.unallocatedAds = 0;
+    }
+    return response;
   }
 
   async getOverview(branchId?: string) {
@@ -720,6 +818,7 @@ export class DashboardService {
       spend,
     }));
 
+    const dailyRevenueSources = new Map<string, { posOrders: number; posAmount: number; facebookDeliveredOrders: number; facebookDeliveredAmount: number; otherDeliveredOrders: number; otherDeliveredAmount: number }>();
     const dailyMap = new Map<
       string,
       {
@@ -759,6 +858,13 @@ export class DashboardService {
         const costPrice = this.n(item.variant?.costPrice);
         return sum + costPrice * this.n(item.qty);
       }, 0);
+      const source = dailyRevenueSources.get(key) || { posOrders: 0, posAmount: 0,
+        facebookDeliveredOrders: 0, facebookDeliveredAmount: 0, otherDeliveredOrders: 0, otherDeliveredAmount: 0 };
+      const channel = String(order.salesChannel || '').toUpperCase();
+      if (channel === 'POS' || channel === 'SHOWROOM') { source.posOrders++; source.posAmount += orderRevenue; }
+      else if (channel.includes('FACEBOOK')) { source.facebookDeliveredOrders++; source.facebookDeliveredAmount += orderRevenue; }
+      else { source.otherDeliveredOrders++; source.otherDeliveredAmount += orderRevenue; }
+      dailyRevenueSources.set(key, source);
       row.revenue += orderRevenue;
       row.cost += orderCost;
       row.orders += 1;
@@ -864,6 +970,7 @@ export class DashboardService {
           profit: row.profit,
           orders: row.orders,
           ...(createdByDay.get(key) || {}),
+          revenueSources: dailyRevenueSources.get(key) || { posOrders: 0, posAmount: 0, facebookDeliveredOrders: 0, facebookDeliveredAmount: 0, otherDeliveredOrders: 0, otherDeliveredAmount: 0 },
         },
       };
     });

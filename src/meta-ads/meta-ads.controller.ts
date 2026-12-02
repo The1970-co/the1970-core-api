@@ -332,7 +332,7 @@ export class MetaAdsController {
   @Post('autopilot/inventory/assess')
   assessInventoryForAds(@Body() body: { ads?: any[] } = {}) {
     const ads = Array.isArray(body?.ads) ? body.ads.slice(0, 500) : [];
-    return this.metaAdsInventoryAutopilotService.assessAdsForScale(ads);
+    return this.metaAdsInventoryAutopilotService.assessAdsForScale(ads, { includeDisplayOnly: true });
   }
 
   @Get('autopilot/inventory/mapping-options')

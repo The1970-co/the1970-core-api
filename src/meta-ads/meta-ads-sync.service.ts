@@ -1166,38 +1166,35 @@ export class MetaAdsSyncService {
       const adSetIds = Array.from(new Set(activeAds.map((x: any) => String(x?.adset_id || '')).filter(Boolean)));
       const campaignIdsFromAds = Array.from(new Set(activeAds.map((x: any) => String(x?.campaign_id || '')).filter(Boolean)));
 
-      // CALL 2: lấy TẤT CẢ Ad Set liên quan trong 1 bulk call.
-      // Không còn graphGet từng adset.
-      let liveAdSetsById: Record<string, any> = {};
-      if (adSetIds.length) {
-        try {
-          liveAdSetsById = await this.graphGet<Record<string, any>>('/', {
-            ids: adSetIds.join(','),
-            fields: 'id,name,campaign_id,status,effective_status,daily_budget,lifetime_budget,start_time,updated_time',
-          });
-        } catch (error: any) {
-          this.logger.warn(`[META_AUTOPILOT_BULK_ADSETS] ${error?.message || error}`);
+      // Mobile manager includes inactive ads: split large ID lists to avoid a single
+      // oversized request losing every Ad Set/Campaign budget.
+      const fetchStructure = async (ids: string[], fields: string, tag: string) => {
+        const result: Record<string, any> = {};
+        const batchSize = 40;
+        for (let i = 0; i < ids.length; i += batchSize) {
+          try {
+            const batch = await this.graphGet<Record<string, any>>('/', {
+              ids: ids.slice(i, i + batchSize).join(','), fields,
+            });
+            for (const [id, value] of Object.entries(batch || {})) {
+              if (value && !value.error) result[id] = value;
+            }
+          } catch (error: any) {
+            this.logger.warn(`[${tag}] batch=${i / batchSize + 1} ${error?.message || error}`);
+          }
         }
-      }
-
+        return result;
+      };
+      const liveAdSetsById = await fetchStructure(adSetIds,
+        'id,name,campaign_id,status,effective_status,daily_budget,lifetime_budget,start_time,updated_time',
+        'META_AUTOPILOT_BULK_ADSETS');
       const campaignIds = Array.from(new Set([
         ...campaignIdsFromAds,
-        ...Object.values(liveAdSetsById || {}).map((x: any) => String(x?.campaign_id || '')).filter(Boolean),
+        ...Object.values(liveAdSetsById).map((x: any) => String(x?.campaign_id || '')).filter(Boolean),
       ]));
-
-      // CALL 3: lấy TẤT CẢ Campaign liên quan trong 1 bulk call.
-      // Đây là nguồn budget CBO đáng tin cậy cho các campaign như QSK925/QJ943.
-      let liveCampaignsById: Record<string, any> = {};
-      if (campaignIds.length) {
-        try {
-          liveCampaignsById = await this.graphGet<Record<string, any>>('/', {
-            ids: campaignIds.join(','),
-            fields: 'id,name,daily_budget,lifetime_budget,status,effective_status',
-          });
-        } catch (error: any) {
-          this.logger.warn(`[META_AUTOPILOT_BULK_CAMPAIGNS] ${error?.message || error}`);
-        }
-      }
+      const liveCampaignsById = await fetchStructure(campaignIds,
+        'id,name,daily_budget,lifetime_budget,status,effective_status',
+        'META_AUTOPILOT_BULK_CAMPAIGNS');
 
       // CALL 4: chỉ giữ Ads đang THỰC SỰ PHÂN PHỐI hôm nay.
       // effective_status=ACTIVE chưa đủ vì Meta có thể để lại ads/test shell ở trạng thái ACTIVE.
@@ -1277,8 +1274,8 @@ export class MetaAdsSyncService {
       const rows = activeAds.map((row: any) => {
         const metaAdId = String(row.id || '');
         const adSetId = String(row.adset_id || '');
-        const campaignId = String(row.campaign_id || '');
         const liveAdSet = liveAdSetsById?.[adSetId] || {};
+        const campaignId = String(row.campaign_id || liveAdSet?.campaign_id || '');
         const liveCampaign = liveCampaignsById?.[campaignId] || {};
         const cachedAd = cachedAdMap.get(metaAdId) as any;
         const rawManualMapping =
@@ -1368,7 +1365,7 @@ export class MetaAdsSyncService {
 
       if (!includeInactive) this.autopilotActiveAdsCache = { at: Date.now(), rows: operationalRows };
       this.logger.log(
-        `[META_AUTOPILOT_LIVE_ADS] account=${accountId} source=META_ACTIVE_BULK rawActive=${rows.length} operational=${operationalRows.length} adsets=${adSetIds.length} campaigns=${campaignIds.length} metaCalls<=4 delivery=today cacheTtlSec=60`,
+        `[META_AUTOPILOT_LIVE_ADS] account=${accountId} source=META_ACTIVE_BULK rawActive=${rows.length} operational=${operationalRows.length} adsets=${adSetIds.length} campaigns=${campaignIds.length} structureBatched=true delivery=today cacheTtlSec=60`,
       );
       return includeInactive ? rows.filter((row: any) => Boolean(row.thumbnailUrl || row.liveThumbnailUrl)) : operationalRows;
     })();
