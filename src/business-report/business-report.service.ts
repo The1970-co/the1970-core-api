@@ -3,6 +3,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { DashboardService } from '../dashboard/dashboard.service';
 import { MobilePushService } from '../mobile-push/mobile-push.service';
 import { ShipmentService } from '../shipment/shipment.service';
+import { OrderService } from '../order/order.service';
 
 const TZ = 'Asia/Ho_Chi_Minh';
 const KEY_PREFIX = 'business_report_settings:';
@@ -46,6 +47,674 @@ function shiftDay(day:string, days:number) {
 const fmt = (n:number) => new Intl.NumberFormat('vi-VN').format(Math.round(n));
 const num = (n:any) => Number.isFinite(Number(n)) ? Number(n) : 0;
 
+// Product-report calculation follows DashboardPage (2026-12-03).
+type ProductFulfillmentFilter = "all" | "shipped" | "unshipped";
+
+type ProductReportOrderDetail = {
+  orderId: string;
+  orderCode: string;
+  customerName: string;
+  source: string;
+  group: "POS" | "Facebook" | "Khác";
+  status: string;
+  paymentStatus: string;
+  quantity: number;
+  revenue: number;
+};
+
+type ProductEconomicsPayload = {
+  fromDate: string; toDate: string; fetchedAt: string; adsAvailable: boolean;
+  catalog: Array<{ id: string; sku: string; productId: string; productName: string; costPrice: number | null }>;
+  ads: Array<{ productId: string; name: string; code: string; spend: number; ads: number; activeAds: number; knownStatuses: number }>;
+  unallocatedSpend: number; unallocatedAds: number; totalSpend: number;
+  unmatched?: Array<{ id: string; name: string; spend: number; reason: string }>;
+};
+
+type ProductOrderReportItem = {
+  totalCost?: number | null;
+  adsSpend?: number | null;
+  adsPerUnit?: number | null;
+  profitAfterAds?: number | null;
+  profitPerUnit?: number | null;
+  profitMargin?: number | null;
+  adsInfo?: ProductEconomicsPayload["ads"][number];
+  id: string;
+  productId?: string | null;
+  variantId?: string | null;
+  name: string;
+  sku?: string | null;
+  meta?: string | null;
+  orderCount: number;
+  quantity: number;
+  revenue: number;
+  shippedQty: number;
+  unshippedQty: number;
+  shippedOrderCount?: number;
+  unshippedOrderCount?: number;
+  actionUrl?: string;
+  productName?: string | null;
+  variantName?: string | null;
+  size?: string | null;
+  color?: string | null;
+  avgOrderValue?: number;
+  orderCodes?: string[];
+  customerNames?: string[];
+  sources?: string[];
+  orderStatuses?: string[];
+  cancelledOrderCount?: number;
+  orderDetails?: ProductReportOrderDetail[];
+  channelQty?: { pos: number; facebook: number; other: number };
+};
+
+type DashboardOrderLine = {
+  id?: string | null;
+  productId?: string | null;
+  variantId?: string | null;
+  productName?: string | null;
+  variantName?: string | null;
+  name?: string | null;
+  sku?: string | null;
+  quantity?: number | string | null;
+  qty?: number | string | null;
+  price?: number | string | null;
+  unitPrice?: number | string | null;
+  salePrice?: number | string | null;
+  finalPrice?: number | string | null;
+  total?: number | string | null;
+  lineTotal?: number | string | null;
+  amount?: number | string | null;
+  totalAmount?: number | string | null;
+  finalAmount?: number | string | null;
+  costPrice?: number | string | null;
+  unitCost?: number | string | null;
+  cost?: number | string | null;
+  lineCost?: number | string | null;
+  totalCost?: number | string | null;
+  status?: string | null;
+  fulfillmentStatus?: string | null;
+  exportedQty?: number | string | null;
+  shippedQty?: number | string | null;
+};
+
+type DashboardOrderRow = {
+  id?: string | null;
+  code?: string | null;
+  orderCode?: string | null;
+  customerName?: string | null;
+  customer?: { name?: string | null; phone?: string | null } | null;
+  phone?: string | null;
+  status?: string | null;
+  fulfillmentStatus?: string | null;
+  deliveryStatus?: string | null;
+  shippingStatus?: string | null;
+  shipmentStatus?: string | null;
+  trackingStatus?: string | null;
+  carrierStatus?: string | null;
+  carrierStatusName?: string | null;
+  ghnStatus?: string | null;
+  codStatus?: string | null;
+  paymentMethod?: string | null;
+  paymentType?: string | null;
+  paymentStatus?: string | null;
+  salesChannel?: string | null;
+  channel?: string | null;
+  orderType?: string | null;
+  finalAmount?: number | string | null;
+  totalAmount?: number | string | null;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+  shipment?: {
+    id?: string | null;
+    carrier?: string | null;
+    trackingCode?: string | null;
+    shippingStatus?: string | null;
+    partnerStatus?: string | null;
+    ahamoveStatus?: string | null;
+    ahamoveSubStatus?: string | null;
+    updatedAt?: string | null;
+  } | null;
+  ahamoveStatus?: string | null;
+  ahamoveSubStatus?: string | null;
+  items?: DashboardOrderLine[];
+  orderItems?: DashboardOrderLine[];
+  lines?: DashboardOrderLine[];
+  orderLines?: DashboardOrderLine[];
+  details?: DashboardOrderLine[];
+};
+
+function toNumber(value: unknown) {
+  const parsed = Number(value || 0);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function normalizeStatusText(value?: unknown) {
+  return String(value || "")
+    .trim()
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/đ/g, "d")
+    .replace(/[\s_-]+/g, " ")
+    .trim();
+}
+
+function isCancelledStatusValue(value?: unknown) {
+  const text = normalizeStatusText(value);
+  if (!text) return false;
+  return (
+    text === "cancelled" ||
+    text === "canceled" ||
+    text === "cancel" ||
+    text.includes("da huy") ||
+    text.includes("huy don") ||
+    text.includes("huy")
+  );
+}
+
+function isCancelledOrder(order: DashboardOrderRow) {
+  return (
+    isCancelledStatusValue(order.status) ||
+    isCancelledStatusValue(order.fulfillmentStatus) ||
+    isCancelledStatusValue(order.deliveryStatus) ||
+    isCancelledStatusValue(order.shippingStatus) ||
+    isCancelledStatusValue(order.shipmentStatus) ||
+    isCancelledStatusValue(order.shipment?.shippingStatus) ||
+    isCancelledStatusValue(order.shipment?.partnerStatus)
+  );
+}
+
+function orderStatusLabel(value?: unknown) {
+  const raw = String(value || "").trim();
+  const text = normalizeStatusText(raw);
+  if (!text) return "Chưa rõ";
+  if (isCancelledStatusValue(text)) return "Đã huỷ";
+  if (text.includes("completed") || text.includes("complete") || text.includes("hoan thanh")) return "Hoàn thành";
+  if (text.includes("delivered") || text.includes("giao thanh cong") || text.includes("da giao")) return "Đã giao";
+  if (text.includes("fulfilled") || text.includes("fulfill")) return "Đã xử lý";
+  if (text.includes("shipped") || text.includes("shipping") || text.includes("dang giao")) return "Đang giao";
+  if (text.includes("approved") || text.includes("duyet")) return "Đã duyệt";
+  if (text.includes("new") || text.includes("created") || text.includes("pending") || text.includes("moi")) return "Mới tạo";
+  if (text.includes("processing") || text.includes("packing") || text.includes("xu ly")) return "Đang xử lý";
+  return raw || "Chưa rõ";
+}
+
+function formatQty(value: unknown) {
+  return new Intl.NumberFormat("vi-VN").format(toNumber(value));
+}
+
+function sumProductChannelQty(details: ProductReportOrderDetail[]) {
+  return details.reduce(
+    (acc, detail) => {
+      const group = String(detail.group || "").toLowerCase();
+      const source = String(detail.source || "").toLowerCase();
+      const qty = toNumber(detail.quantity);
+      if (group === "pos" || (!group && source.includes("pos"))) acc.pos += qty;
+      else if (group === "facebook" || (!group && /facebook|fb|cod|meta/.test(source))) acc.facebook += qty;
+      else acc.other += qty;
+      return acc;
+    },
+    { pos: 0, facebook: 0, other: 0 },
+  );
+}
+
+function orderLinesOf(order: DashboardOrderRow): DashboardOrderLine[] {
+  return (
+    order.items ||
+    order.orderItems ||
+    order.lines ||
+    order.orderLines ||
+    order.details ||
+    []
+  );
+}
+
+function isPosOrder(order: DashboardOrderRow) {
+  const raw =
+    `${order.salesChannel || ""} ${order.channel || ""} ${order.orderType || ""} ${order.paymentMethod || ""}`.toLowerCase();
+  return (
+    raw.includes("pos") ||
+    raw.includes("bán lẻ") ||
+    raw.includes("ban le") ||
+    raw.includes("retail") ||
+    raw.includes("quầy") ||
+    raw.includes("quay")
+  );
+}
+
+function isCodOrder(order: DashboardOrderRow) {
+  const raw =
+    `${order.salesChannel || ""} ${order.channel || ""} ${order.orderType || ""} ${order.paymentMethod || ""} ${order.paymentType || ""}`.toLowerCase();
+  // Với hệ thống The 1970: đơn Facebook được xem như nhóm COD/online cần giao hàng.
+  return (
+    raw.includes("facebook") ||
+    raw.includes("fb") ||
+    raw.includes("meta") ||
+    raw.includes("cod") ||
+    raw.includes("giao hàng") ||
+    raw.includes("ship") ||
+    raw.includes("delivery")
+  );
+}
+
+function getOrderAmount(order: DashboardOrderRow) {
+  return toNumber(order.finalAmount ?? order.totalAmount ?? 0);
+}
+
+function isOrderInDateRange(
+  order: DashboardOrderRow,
+  fromDate: string,
+  toDate: string,
+) {
+  if (!order.createdAt) return true;
+  const created = new Date(order.createdAt);
+  if (Number.isNaN(created.getTime())) return true;
+  const start = new Date(`${fromDate}T00:00:00+07:00`);
+  const end = new Date(`${toDate}T23:59:59.999+07:00`);
+  return created >= start && created <= end;
+}
+
+function isLineShipped(order: DashboardOrderRow, line: DashboardOrderLine) {
+  const raw =
+    `${line.status || ""} ${line.fulfillmentStatus || ""} ${order.status || ""} ${order.fulfillmentStatus || ""}`.toLowerCase();
+  return (
+    raw.includes("shipped") ||
+    raw.includes("delivered") ||
+    raw.includes("completed") ||
+    raw.includes("success") ||
+    raw.includes("xuất") ||
+    raw.includes("xuat") ||
+    raw.includes("đã giao") ||
+    raw.includes("da giao")
+  );
+}
+
+function getOrderLineQty(line: DashboardOrderLine) {
+  return toNumber(line.quantity ?? line.qty ?? 0);
+}
+
+function getOrderLineRevenue(line: DashboardOrderLine) {
+  const qty = getOrderLineQty(line);
+  const direct = toNumber(
+    line.total ??
+      line.lineTotal ??
+      line.amount ??
+      line.totalAmount ??
+      line.finalAmount,
+  );
+  if (direct > 0) return direct;
+  const unit = toNumber(
+    line.price ?? line.unitPrice ?? line.salePrice ?? line.finalPrice,
+  );
+  return unit * qty;
+}
+
+function productReportFromOrders(
+  orders: DashboardOrderRow[],
+): ProductOrderReportItem[] {
+  const activeOrders = orders.filter((order) => !isCancelledOrder(order));
+  const map = new Map<
+    string,
+    ProductOrderReportItem & {
+      orderIds: Set<string>;
+      orderCodeSet: Set<string>;
+      customerSet: Set<string>;
+      sourceSet: Set<string>;
+      orderStatusSet: Set<string>;
+      orderDetails: ProductReportOrderDetail[];
+    }
+  >();
+
+  activeOrders.forEach((order, orderIndex) => {
+    const orderId = String(
+      order.id || order.code || order.orderCode || orderIndex,
+    );
+    const orderCode = String(order.code || order.orderCode || order.id || "—");
+    const customerName = String(
+      order.customerName || order.customer?.name || "—",
+    );
+    const source = String(
+      order.salesChannel || order.channel || order.orderType || "—",
+    );
+    const group: "POS" | "Facebook" | "Khác" = isPosOrder(order)
+      ? "POS"
+      : isCodOrder(order)
+        ? "Facebook"
+        : "Khác";
+    const lines = orderLinesOf(order);
+    const orderAmount = getOrderAmount(order);
+    const totalQtyInOrder = lines.reduce(
+      (sum, line) => sum + getOrderLineQty(line),
+      0,
+    );
+
+    lines.forEach((line, lineIndex) => {
+      const qty = getOrderLineQty(line);
+      if (qty <= 0) return;
+
+      const key = String(
+        line.variantId ||
+          line.productId ||
+          line.sku ||
+          line.id ||
+          `${line.name || line.productName || "SP"}-${lineIndex}`,
+      );
+      const productName = String(
+        line.productName ||
+          line.name ||
+          line.variantName ||
+          line.sku ||
+          "Sản phẩm",
+      );
+      const variantName = String(line.variantName || line.name || "");
+      const shippedQty = isLineShipped(order, line)
+        ? toNumber(line.shippedQty ?? line.exportedQty ?? qty)
+        : toNumber(line.shippedQty ?? line.exportedQty ?? 0);
+      const directRevenue = getOrderLineRevenue(line);
+      const revenue =
+        directRevenue > 0
+          ? directRevenue
+          : totalQtyInOrder > 0
+            ? Math.round((orderAmount * qty) / totalQtyInOrder)
+            : 0;
+      const existing = map.get(key);
+
+      if (!existing) {
+        map.set(key, {
+          id: key,
+          productId: line.productId || null,
+          variantId: line.variantId || null,
+          name: variantName || productName,
+          productName,
+          variantName,
+          sku: line.sku || null,
+          meta: line.sku || null,
+          orderCount: 0,
+          quantity: 0,
+          revenue: 0,
+          shippedQty: 0,
+          unshippedQty: 0,
+          avgOrderValue: 0,
+          orderCodes: [],
+          customerNames: [],
+          sources: [],
+          orderStatuses: [],
+          cancelledOrderCount: 0,
+          orderDetails: [],
+          orderIds: new Set<string>(),
+          orderCodeSet: new Set<string>(),
+          customerSet: new Set<string>(),
+          sourceSet: new Set<string>(),
+          orderStatusSet: new Set<string>(),
+        });
+      }
+
+      const target = map.get(key)!;
+      target.orderIds.add(orderId);
+      if (orderCode && orderCode !== "—") target.orderCodeSet.add(orderCode);
+      if (customerName && customerName !== "—")
+        target.customerSet.add(customerName);
+      if (source && source !== "—") target.sourceSet.add(source);
+      target.orderStatusSet.add(
+        orderStatusLabel(order.status || order.fulfillmentStatus || order.deliveryStatus),
+      );
+      target.orderDetails.push({
+        orderId,
+        orderCode,
+        customerName,
+        source,
+        group,
+        status: String(order.status || order.fulfillmentStatus || "—"),
+        paymentStatus: String(
+          order.paymentStatus ||
+            order.paymentMethod ||
+            order.paymentType ||
+            "—",
+        ),
+        quantity: qty,
+        revenue,
+      });
+      target.quantity += qty;
+      target.revenue += revenue;
+      target.shippedQty += shippedQty;
+      target.unshippedQty += Math.max(qty - shippedQty, 0);
+    });
+  });
+
+  return Array.from(map.values())
+    .map((item) => ({
+      ...item,
+      orderCount: item.orderIds.size,
+      avgOrderValue: item.orderIds.size
+        ? Math.round(item.revenue / item.orderIds.size)
+        : 0,
+      orderCodes: Array.from(item.orderCodeSet).slice(0, 12),
+      customerNames: Array.from(item.customerSet).slice(0, 12),
+      sources: Array.from(item.sourceSet).slice(0, 12),
+      orderStatuses: Array.from(item.orderStatusSet).slice(0, 8),
+      channelQty: sumProductChannelQty(item.orderDetails),
+      orderDetails: item.orderDetails.slice(0, 200),
+      orderIds: undefined,
+      orderCodeSet: undefined,
+      customerSet: undefined,
+      sourceSet: undefined,
+      orderStatusSet: undefined,
+    }))
+    .sort(
+      (a, b) =>
+        b.quantity - a.quantity ||
+        b.revenue - a.revenue ||
+        b.orderCount - a.orderCount,
+    );
+}
+
+function mergeProductRowsByMainProduct(
+  rows: ProductOrderReportItem[],
+): ProductOrderReportItem[] {
+  const map = new Map<
+    string,
+    ProductOrderReportItem & {
+      orderIdSet: Set<string>;
+      orderCodeSet: Set<string>;
+      customerSet: Set<string>;
+      sourceSet: Set<string>;
+      statusSet: Set<string>;
+      variantSet: Set<string>;
+      skuSet: Set<string>;
+      detailRows: ProductReportOrderDetail[];
+    }
+  >();
+
+  rows.forEach((row, index) => {
+    const productName = String(row.productName || row.name || "Sản phẩm").trim();
+    const key = String(row.productId || productName || row.id || index).toLowerCase();
+
+    if (!map.has(key)) {
+      map.set(key, {
+        ...row,
+        id: `main-${key}`,
+        name: productName,
+        productName,
+        variantName: "",
+        sku: "",
+        meta: "",
+        orderCount: 0,
+        quantity: 0,
+        revenue: 0,
+        totalCost: 0,
+        shippedQty: 0,
+        unshippedQty: 0,
+        shippedOrderCount: 0,
+        unshippedOrderCount: 0,
+        avgOrderValue: 0,
+        orderCodes: [],
+        customerNames: [],
+        sources: [],
+        orderStatuses: [],
+        cancelledOrderCount: 0,
+        orderDetails: [],
+        orderIdSet: new Set<string>(),
+        orderCodeSet: new Set<string>(),
+        customerSet: new Set<string>(),
+        sourceSet: new Set<string>(),
+        statusSet: new Set<string>(),
+        variantSet: new Set<string>(),
+        skuSet: new Set<string>(),
+        detailRows: [],
+        channelQty: { pos: 0, facebook: 0, other: 0 },
+      });
+    }
+
+    const target = map.get(key)!;
+    const details = Array.isArray(row.orderDetails) ? row.orderDetails : [];
+
+    if (details.length) {
+      details.forEach((detail) => {
+        const orderKey = String(detail.orderId || detail.orderCode || "").trim();
+        if (orderKey) target.orderIdSet.add(orderKey);
+        if (detail.orderCode) target.orderCodeSet.add(detail.orderCode);
+        if (detail.customerName) target.customerSet.add(detail.customerName);
+        if (detail.source) target.sourceSet.add(detail.source);
+        if (detail.status) target.statusSet.add(orderStatusLabel(detail.status));
+        target.detailRows.push(detail);
+      });
+    } else {
+      for (let i = 0; i < Math.max(1, toNumber(row.orderCount)); i += 1) {
+        target.orderIdSet.add(`${row.id}-${i}`);
+      }
+      (row.orderCodes || []).forEach((value) => target.orderCodeSet.add(value));
+      (row.customerNames || []).forEach((value) => target.customerSet.add(value));
+      (row.sources || []).forEach((value) => target.sourceSet.add(value));
+      (row.orderStatuses || []).forEach((value) => target.statusSet.add(value));
+    }
+
+    if (row.variantName && row.variantName !== productName) {
+      target.variantSet.add(String(row.variantName));
+    }
+    if (row.sku) target.skuSet.add(String(row.sku));
+
+    const perChannel = row.channelQty || (details.length ? sumProductChannelQty(details) : null);
+    if (perChannel && target.channelQty) {
+      target.channelQty.pos += toNumber(perChannel.pos);
+      target.channelQty.facebook += toNumber(perChannel.facebook);
+      target.channelQty.other += toNumber(perChannel.other);
+    } else {
+      // Không suy đoán số lượng từ danh sách tên nguồn nếu API không trả chi tiết.
+      target.channelQty = undefined;
+    }
+    target.quantity += toNumber(row.quantity);
+    target.revenue += toNumber(row.revenue);
+    target.totalCost = target.totalCost == null || row.totalCost == null ? null : target.totalCost + row.totalCost;
+    target.shippedQty += toNumber(row.shippedQty);
+    target.unshippedQty += toNumber(row.unshippedQty);
+    target.cancelledOrderCount =
+      toNumber(target.cancelledOrderCount) + toNumber(row.cancelledOrderCount);
+  });
+
+  return Array.from(map.values()).map((item) => {
+    const variantCount = item.variantSet.size;
+    const skuCount = item.skuSet.size;
+    const orderCount = item.orderIdSet.size || toNumber(item.orderCount);
+
+    return {
+      ...item,
+      orderCount,
+      avgOrderValue: orderCount ? Math.round(item.revenue / orderCount) : 0,
+      variantName: variantCount ? `${formatQty(variantCount)} phiên bản` : "Gộp sản phẩm chính",
+      sku: skuCount ? `${formatQty(skuCount)} SKU` : null,
+      meta: skuCount
+        ? Array.from(item.skuSet).slice(0, 3).join(", ") +
+          (skuCount > 3 ? ` +${skuCount - 3}` : "")
+        : null,
+      orderCodes: Array.from(item.orderCodeSet).slice(0, 12),
+      customerNames: Array.from(item.customerSet).slice(0, 12),
+      sources: Array.from(item.sourceSet).slice(0, 12),
+      orderStatuses: Array.from(item.statusSet).slice(0, 8),
+      orderDetails: item.detailRows.slice(0, 300),
+      orderIdSet: undefined,
+      orderCodeSet: undefined,
+      customerSet: undefined,
+      sourceSet: undefined,
+      statusSet: undefined,
+      variantSet: undefined,
+      skuSet: undefined,
+      detailRows: undefined,
+    } as ProductOrderReportItem;
+  });
+}
+
+function enrichProductRows(rows: ProductOrderReportItem[], economics: ProductEconomicsPayload | null): ProductOrderReportItem[] {
+    const variants = economics?.catalog || [];
+    const byId = new Map(variants.map(v => [v.id, v]));
+    const bySku = new Map(variants.map(v => [v.sku.trim().toUpperCase(), v]));
+    return rows.map(row => {
+      const v = byId.get(row.variantId || "") || bySku.get(String(row.sku || "").trim().toUpperCase());
+      return { ...row, productId: v?.productId || row.productId,
+        productName: v?.productName || row.productName,
+        totalCost: v?.costPrice != null && v.costPrice > 0 ? v.costPrice * row.quantity : null };
+    });
+}
+function buildProductReportRows(economicsRows: ProductOrderReportItem[], economics: ProductEconomicsPayload | null, mainProduct = true) {
+  const adsByProduct = new Map((economics?.ads || []).map(a => [a.productId, a]));
+  return (mainProduct
+    ? mergeProductRowsByMainProduct(economicsRows)
+    : economicsRows).map((row): ProductOrderReportItem => {
+      const adsInfo = adsByProduct.get(row.productId || "");
+      // Ads are a product-family expense. Never repeat the full spend on each variant.
+      const adsSpend = mainProduct && economics?.adsAvailable && row.productId ? (adsInfo?.spend || 0) : null;
+      const profitAfterAds = adsSpend != null && row.totalCost != null ? row.revenue - row.totalCost - adsSpend : null;
+      return { ...row, adsInfo, adsSpend,
+        adsPerUnit: adsSpend != null && row.quantity > 0 ? adsSpend / row.quantity : null,
+        profitAfterAds,
+        profitPerUnit: profitAfterAds != null && row.quantity > 0 ? profitAfterAds / row.quantity : null,
+        profitMargin: profitAfterAds != null && row.revenue > 0 ? profitAfterAds / row.revenue * 100 : null };
+    });
+}
+function matchesProductFulfillmentFilter(item: ProductOrderReportItem, fulfillment: ProductFulfillmentFilter) {
+  if (fulfillment === 'shipped') return item.shippedQty > 0;
+  if (fulfillment === 'unshipped') return item.unshippedQty > 0 || item.shippedQty === 0;
+  return true;
+}
+function summarizeProductReport(rows: ProductOrderReportItem[], filteredRows: ProductOrderReportItem[], fulfillment: ProductFulfillmentFilter) {
+  const productReportSummarySourceRows = rows.filter(
+    item => matchesProductFulfillmentFilter(item, fulfillment),
+  );
+  const productReportSummaryOrderIds = new Set<string>();
+  let productReportFallbackOrderCount = 0;
+
+  productReportSummarySourceRows.forEach((item, itemIndex) => {
+    const details = Array.isArray(item.orderDetails) ? item.orderDetails : [];
+    if (details.length) {
+      details.forEach((detail, detailIndex) => {
+        const key = String(
+          detail.orderId || detail.orderCode || `${item.id || itemIndex}-${detailIndex}`,
+        ).trim();
+        if (key) productReportSummaryOrderIds.add(key);
+      });
+      return;
+    }
+
+    productReportFallbackOrderCount += toNumber(item.orderCount);
+  });
+
+  const productReportSummaryTotals = productReportSummarySourceRows.reduce(
+    (acc, item) => ({
+      quantity: acc.quantity + item.quantity,
+      revenue: acc.revenue + item.revenue,
+    }),
+    { quantity: 0, revenue: 0 },
+  );
+
+  return {
+    productCount: filteredRows.length,
+    orderCount: productReportSummaryOrderIds.size || productReportFallbackOrderCount,
+    quantity: productReportSummaryTotals.quantity,
+    revenue: productReportSummaryTotals.revenue,
+  };
+
+}
+
+
+
 @Injectable()
 export class BusinessReportService implements OnModuleInit, OnModuleDestroy {
   private timer?: ReturnType<typeof setTimeout>;
@@ -58,7 +727,7 @@ export class BusinessReportService implements OnModuleInit, OnModuleDestroy {
   private lastTickAt: Date | null = null;
   private lastTickError: string | null = null;
   private lastTickSummary: Record<string, unknown> | null = null;
-  constructor(private prisma:PrismaService, private dashboard:DashboardService, private push:MobilePushService, private shipment:ShipmentService) {}
+  constructor(private prisma:PrismaService, private dashboard:DashboardService, private push:MobilePushService, private shipment:ShipmentService, private orders:OrderService) {}
   onModuleInit() {
     // One-shot timer to the next configured local time; no per-minute polling.
     void this.planNextRun(true).catch(error => console.error('[REPORT_SCHEDULER_INIT_FAILED]', error));
@@ -270,50 +939,63 @@ export class BusinessReportService implements OnModuleInit, OnModuleDestroy {
       ads,operating,historical:daily,
     };
   }
-  // Product report uses the same fundamental fields as Dashboard product-created report:
-  // Order.createdAt, cancellation by INTERNAL Order.status, OrderItem.qty/lineTotal,
-  // and ProductVariant.productId to combine sizes/colors into the main product.
-  async productSnapshot(now = new Date(), requestedDay?: string, requestedEnd?: string) {
-    const current=vnParts(now);
-    const day = requestedDay || current.day;
-    const toDate = requestedEnd || day;
-    const time = current.time;
-    // Validate requested day; the endpoint supports viewing the report's original date.
-    const valid = (d:string) => /^\d{4}-\d{2}-\d{2}$/.test(d) && Number.isFinite(Date.parse(d)) && new Date(d).toISOString().slice(0,10) === d;
-    if (!valid(day) || !valid(toDate) || day > toDate || toDate > current.day || Date.parse(toDate)-Date.parse(day)> 365*86400000) throw new BadRequestException('Khoảng ngày báo cáo không hợp lệ (tối đa 366 ngày)');
-    const orders = await this.prisma.order.findMany({
-      where:{createdAt:{gte:vnUtc(day),lt:vnUtc(shiftDay(toDate,1))},status:{not:'CANCELLED'}},
-      select:{
-        id:true,salesChannel:true,finalAmount:true,
-        items:{select:{qty:true,lineTotal:true,productName:true,sku:true,variantId:true,
-          variant:{select:{productId:true,costPrice:true,product:{select:{name:true}}}}}},
-      },
-    });
-    type ProductLine={productId:string|null;name:string;quantity:number;pos:number;facebook:number;other:number;revenue:number;cost:number;missingCostQty:number;orderIds:Set<string>};
-    const grouped=new Map<string,ProductLine>();
-    for(const order of orders){
-      const channel=String(order.salesChannel||'').toUpperCase();
-      const group: 'pos'|'facebook'|'other' = channel==='POS'||channel==='SHOWROOM'?'pos':channel==='FACEBOOK_MANUAL'?'facebook':'other';
-      for(const line of order.items){
-        const qty=num(line.qty);
-        if(qty<=0)continue;
-        const productId=line.variant?.productId||null;
-        const name=String(line.variant?.product?.name||line.productName||line.sku||'Sản phẩm').trim();
-        // When catalog relation is missing, group by the saved order-item product name.
-        const key=productId?`product:${productId}`:`name:${name.toLocaleLowerCase('vi-VN')}`;
-        let row=grouped.get(key);
-        if(!row){row={productId,name,quantity:0,pos:0,facebook:0,other:0,revenue:0,cost:0,missingCostQty:0,orderIds:new Set()};grouped.set(key,row);}
-        row.quantity+=qty;
-        row[group]+=qty;
-        row.revenue+=num(line.lineTotal);
-        const unitCost = Number(line.variant?.costPrice ?? 0);
-        if (Number.isFinite(unitCost) && unitCost > 0) row.cost += unitCost*qty;
-        else row.missingCostQty += qty;
-        row.orderIds.add(order.id);
-      }
+  // Use exactly the order list service that powers /orders on the web Dashboard.
+  // For scheduled notifications, no Meta API call is required; the same catalog
+  // and grouping are used, with the existing all-orders scope.
+  async productSnapshot(now = new Date(), requestedDay?: string, options: {
+    fromDate?: string; toDate?: string; fulfillment?: string; user?: any; includeAds?: boolean;
+  } = {}) {
+    const current = vnParts(now);
+    const fromDate = options.fromDate ?? requestedDay ?? current.day;
+    const toDate = options.toDate ?? requestedDay ?? fromDate;
+    const valid = (s:string) => /^\d{4}-\d{2}-\d{2}$/.test(s) && Number.isFinite(Date.parse(s)) && new Date(s).toISOString().slice(0,10) === s;
+    if (!valid(fromDate) || !valid(toDate) || fromDate > toDate || Date.parse(toDate)-Date.parse(fromDate)>365*86400000) {
+      throw new BadRequestException('Khoảng ngày báo cáo không hợp lệ');
     }
-    const products=[...grouped.values()].map(({orderIds,...r})=>({...r,cost:r.missingCostQty ? null : r.cost,orderCount:orderIds.size})).sort((a,b)=>b.quantity-a.quantity||b.revenue-a.revenue||a.name.localeCompare(b.name,'vi'));
-    return {day,fromDate:day,toDate,time,productCount:products.length,orderCount:orders.length,quantity:products.reduce((s,x)=>s+x.quantity,0),revenue:products.reduce((s,x)=>s+x.revenue,0),products};
+    const fulfillment = options.fulfillment ?? 'all';
+    if (fulfillment !== 'all' && fulfillment !== 'shipped' && fulfillment !== 'unshipped') throw new BadRequestException('Bộ lọc xuất kho không hợp lệ');
+    const user = options.user;
+    this.owner(user);
+    const loadOrders = async () => {
+      const rows: DashboardOrderRow[] = [];
+      const seen = new Set<string>();
+      for (let page=1; page<=100; page++) {
+        const response = await this.orders.getOrders({page,pageSize:100,dateFrom:fromDate,dateTo:toDate}, user);
+        if (!Array.isArray(response?.data)) throw new Error('Không lấy được danh sách đơn từ nguồn Tổng quan');
+        for (const order of response.data as DashboardOrderRow[]) {
+          const key = String(order.id || order.orderCode || order.code || '').trim();
+          if (key && seen.has(key)) continue;
+          if (key) seen.add(key);
+          if (isOrderInDateRange(order, fromDate, toDate) && !isCancelledOrder(order)) rows.push(order);
+        }
+        if (page >= response.pagination.totalPages) return rows;
+      }
+      throw new BadRequestException('Khoảng ngày vượt giới hạn 10.000 đơn của Tổng quan; hãy chọn kỳ ngắn hơn');
+    };
+    const loadEconomics = async (): Promise<ProductEconomicsPayload | null> => {
+      if (options.includeAds) {
+        // Same endpoint implementation as /dashboard/product-economics.
+        const e = await this.dashboard.getProductEconomics(fromDate,toDate);
+        return e;
+      }
+      const variants = await this.prisma.productVariant.findMany({select:{id:true,sku:true,productId:true,costPrice:true,product:{select:{name:true}}}});
+      return {fromDate,toDate,fetchedAt:now.toISOString(),adsAvailable:false,ads:[],unallocatedSpend:0,unallocatedAds:0,totalSpend:0,
+        catalog:variants.map(v=>({id:v.id,sku:v.sku,productId:v.productId,productName:v.product.name,costPrice:v.costPrice==null?null:num(v.costPrice)}))};
+    };
+    const [orders,economics] = await Promise.all([loadOrders(),loadEconomics()]);
+    const rows = productReportFromOrders(orders);
+    const filtered = buildProductReportRows(enrichProductRows(rows,economics),economics,true)
+      .filter(row=>matchesProductFulfillmentFilter(row,fulfillment)).sort((a,b)=>b.quantity-a.quantity);
+    const summary = summarizeProductReport(rows,filtered,fulfillment);
+    // Return only the fields needed by report UI and existing push formatter.
+    const products = filtered.map(row=>({id:row.id,productId:row.productId ?? null,name:row.name,productName:row.productName,
+      quantity:row.quantity,revenue:row.revenue,orderCount:row.orderCount,channelQty:row.channelQty,
+      pos:row.channelQty?.pos ?? 0,facebook:row.channelQty?.facebook ?? 0,other:row.channelQty?.other ?? 0,
+      shippedQty:row.shippedQty,unshippedQty:row.unshippedQty,totalCost:row.totalCost ?? null,cost:row.totalCost ?? null,
+      adsInfo:row.adsInfo,adsSpend:row.adsSpend ?? null,adsPerUnit:row.adsPerUnit ?? null,profitAfterAds:row.profitAfterAds ?? null,
+      profitPerUnit:row.profitPerUnit ?? null,profitMargin:row.profitMargin ?? null}));
+    return {day:fromDate,fromDate,toDate,time:current.time,fulfillment,...summary,products,
+      economics: economics ? {adsAvailable:economics.adsAvailable,fetchedAt:economics.fetchedAt,totalSpend:economics.totalSpend,unallocatedSpend:economics.unallocatedSpend} : null};
   }
 
   private productPushBody(s:Awaited<ReturnType<BusinessReportService['productSnapshot']>>,topN:number){
@@ -330,16 +1012,16 @@ export class BusinessReportService implements OnModuleInit, OnModuleDestroy {
     return [head,...lines,footer].join('\n');
   }
 
-  async productPreview(user:any, requestedDay?:string, requestedEnd?:string){
+  async productPreview(user:any, requestedDay?:string, fromDate?:string, toDate?:string, fulfillment?:string){
     this.owner(user);
-    const s=await this.productSnapshot(new Date(),requestedDay,requestedEnd);
+    const s=await this.productSnapshot(new Date(),requestedDay,{fromDate,toDate,fulfillment,user,includeAds:true});
     const body=this.productPushBody(s,s.products.length);
     return {title:`Sản phẩm tạo đơn ${s.day} · ${s.time}`,body,snapshot:s};
   }
   async productTest(user:any,tokenId?:string){
     const id=this.owner(user);
     const c=await this.settings(user);
-    const s=await this.productSnapshot();
+    const s=await this.productSnapshot(new Date(),undefined,{user});
     return this.push.notifyReport(id,'[Thử] Báo cáo sản phẩm',this.productPushBody(s,c.productReport.topN),{kind:'product_test',day:s.day,reportPath:'/mobile/reports/products'},tokenId);
   }
 
@@ -513,7 +1195,7 @@ export class BusinessReportService implements OnModuleInit, OnModuleDestroy {
 
         // Product report is independent of business report: each has its own timetable.
         if(pendingProducts.length){
-          const productData=await this.productSnapshot();
+          const productData=await this.productSnapshot(new Date(),undefined,{user:{id:userId,role:'OWNER'}});
           const productBody=this.productPushBody(productData,c.productReport.topN);
           for(const slot of pendingProducts){
             stats.sentChecks++;

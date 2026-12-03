@@ -1,5 +1,9 @@
 import {
   Body,
+  BadRequestException,
+  BadGatewayException,
+  UploadedFile,
+  UseInterceptors,
   Controller,
   Get,
   Patch,
@@ -7,6 +11,8 @@ import {
   Query,
   UseGuards,
 } from "@nestjs/common";
+import { FileInterceptor } from "@nestjs/platform-express";
+import cloudinary from "../utils/cloudinary";
 import { JwtGuard } from "../auth/jwt.guard";
 import { PermissionGuard } from "../auth/guards/permission.guard";
 import { RequirePermissions } from "../auth/decorators/require-permissions.decorator";
@@ -16,6 +22,33 @@ import { WebsiteHomepageService } from "./website-homepage.service";
 @Controller("website/homepage")
 export class WebsiteHomepageAdminController {
   constructor(private readonly service: WebsiteHomepageService) {}
+
+  @Post("upload-video")
+  @RequirePermissions("website.edit", "website.image.upload")
+  @UseInterceptors(FileInterceptor("file", { limits: { fileSize: 50 * 1024 * 1024, files: 1 } }))
+  async uploadVideo(@UploadedFile() file: Express.Multer.File) {
+    if (!file?.buffer?.length || !["video/mp4", "video/webm"].includes(file.mimetype)) {
+      throw new BadRequestException("Chỉ hỗ trợ video MP4 hoặc WebM (tối đa 50 MB).");
+    }
+    // Check container signatures before sending to the existing media provider.
+    const b = file.buffer;
+    const mp4 = b.length >= 12 && b.subarray(4, 8).toString("ascii") === "ftyp";
+    const webm = b.length >= 4 && b.subarray(0, 4).equals(Buffer.from([0x1a, 0x45, 0xdf, 0xa3]));
+    if (!(file.mimetype === "video/mp4" ? mp4 : webm)) throw new BadRequestException("File video không hợp lệ.");
+    try {
+      const result = await new Promise<{ secure_url: string }>((resolve, reject) => {
+        const stream = cloudinary.uploader.upload_stream({ folder: "the1970/homepage", resource_type: "video", allowed_formats: ["mp4", "webm"], timeout: 120000 }, (error, result) => {
+          if (error || !result?.secure_url) reject(error || new Error("Missing video URL"));
+          else resolve(result);
+        });
+        stream.on("error", reject);
+        stream.end(b);
+      });
+      return { success: true, url: result.secure_url };
+    } catch {
+      throw new BadGatewayException("Không tải được video lên Cloudinary. Kiểm tra dung lượng và cấu hình lưu trữ.");
+    }
+  }
 
   @Get()
   @RequirePermissions("website.view")
