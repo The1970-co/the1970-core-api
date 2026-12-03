@@ -4123,6 +4123,8 @@ model WebsiteProduct {
 
   publishedAt DateTime?
   scheduledAt DateTime?
+  launchAt    DateTime?
+  detailInfo  Json @default("{}")
   createdAt   DateTime  @default(now())
   updatedAt   DateTime  @updatedAt
 

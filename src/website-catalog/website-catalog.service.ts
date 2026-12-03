@@ -9,6 +9,8 @@ import {
 import { ProductStatus, VariantStatus, WebsitePublishStatus } from "@prisma/client";
 import type { Prisma } from "@prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
+import { parseLaunchDate } from "./collection-order";
+import { cleanProductDetailInfo } from "./size-guide";
 
 @Injectable()
 export class WebsiteCatalogService implements OnModuleInit, OnModuleDestroy {
@@ -37,6 +39,16 @@ export class WebsiteCatalogService implements OnModuleInit, OnModuleDestroy {
   }
 
   constructor(private readonly prisma: PrismaService) {}
+
+  private productDetailInfo(value: unknown): Prisma.InputJsonValue {
+    try { return cleanProductDetailInfo(value) as unknown as Prisma.InputJsonValue; }
+    catch(error) { throw new BadRequestException(error instanceof Error ? error.message : "Thông tin sản phẩm không hợp lệ."); }
+  }
+
+  private launchDate(value: unknown): Date | null {
+    try { return parseLaunchDate(value ?? null); }
+    catch { throw new BadRequestException("Ngày ra mắt không hợp lệ."); }
+  }
 
   private text(value: unknown) {
     return String(value ?? "").trim();
@@ -254,6 +266,7 @@ export class WebsiteCatalogService implements OnModuleInit, OnModuleDestroy {
         slug,
         status: nextStatus,
         scheduledAt,
+        launchAt: this.launchDate(body?.launchDate),
         marketVn: body?.marketVn !== false,
         marketInternational: body?.marketInternational === true,
         featured: body?.featured === true,
@@ -268,6 +281,7 @@ export class WebsiteCatalogService implements OnModuleInit, OnModuleDestroy {
         descriptionVi: this.nullable(body?.descriptionVi),
         descriptionEn: this.nullable(body?.descriptionEn),
         spin360: this.normalizeSpin360(body?.spin360),
+        detailInfo: this.productDetailInfo(body?.detailInfo ?? {}),
         coverImageUrl: this.nullable(body?.coverImageUrl) || images[0]?.url || null,
         seoTitleVi: this.nullable(body?.seoTitleVi),
         seoTitleEn: this.nullable(body?.seoTitleEn),
@@ -314,6 +328,7 @@ export class WebsiteCatalogService implements OnModuleInit, OnModuleDestroy {
           colorKey,
           status: nextStatus,
           scheduledAt,
+          ...(body?.launchDate === undefined ? {} : { launchAt: this.launchDate(body.launchDate) }),
           marketVn: body?.marketVn === undefined ? current.marketVn : body.marketVn === true,
           marketInternational:
             body?.marketInternational === undefined
@@ -346,6 +361,7 @@ export class WebsiteCatalogService implements OnModuleInit, OnModuleDestroy {
             body?.descriptionEn === undefined
               ? current.descriptionEn
               : this.nullable(body.descriptionEn),
+          ...(body?.detailInfo !== undefined ? {detailInfo:this.productDetailInfo(body.detailInfo)} : {}),
           ...(body?.spin360 !== undefined ? { spin360: this.normalizeSpin360(body.spin360) } : colorKey !== current.colorKey ? { spin360: {} } : {}),
           coverImageUrl:
             body?.coverImageUrl === undefined
@@ -444,6 +460,9 @@ export class WebsiteCatalogService implements OnModuleInit, OnModuleDestroy {
           : [],
         featured: row.featured,
         publishedAt: row.publishedAt,
+        launchAt: row.launchAt,
+        detailInfo: row.detailInfo,
+        sortOrder: row.sortOrder,
         variants: variants.map((v) => ({
           id: v.id,
           sku: v.sku,
