@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
   NotFoundException,
@@ -58,6 +59,106 @@ export class InventoryService {
         "Bạn không có quyền truy cập chi nhánh này.",
       );
     }
+  }
+
+  private getStorageTagsBranch(requestedBranchId: unknown, user?: any) {
+    const branchId = (typeof requestedBranchId === "string" && requestedBranchId.trim())
+      || this.resolveBranchIdFromUser(user);
+    if (!branchId) throw new BadRequestException("Chọn chi nhánh lưu kho.");
+    this.ensureBranchAccess(user, branchId);
+    return String(branchId);
+  }
+
+  async getProductStorageTags(requestedBranchId: string, user?: any) {
+    const branchId = this.getStorageTagsBranch(requestedBranchId, user);
+    return this.prisma.productStorageTags.findMany({
+      where: { branchId, NOT: { tags: { isEmpty: true } } },
+      select: { productId: true, tags: true },
+    });
+  }
+
+  async updateProductStorageTags(
+    productId: string,
+    body: { branchId?: string; tags?: unknown; previousTags?: unknown },
+    user?: any,
+  ) {
+    const branchId = this.getStorageTagsBranch(body?.branchId, user);
+    const readTags = (value: unknown): string[] => {
+      if (!Array.isArray(value) || value.length > 10 || value.some(
+        (tag) => typeof tag !== "string" || tag.length > 80 || /[,\r\n]/.test(tag),
+      )) {
+        throw new BadRequestException("Tối đa 10 thẻ vị trí, mỗi thẻ tối đa 80 ký tự.");
+      }
+      const tags = new Map<string, string>();
+      for (const tag of value) {
+        const label = tag.trim().replace(/\s+/g, " ").normalize("NFC");
+        const key = label.toLocaleLowerCase("vi");
+        if (label && !tags.has(key)) tags.set(key, label);
+      }
+      return [...tags.values()];
+    };
+
+    const tags = readTags(body?.tags);
+    const expected = readTags(body?.previousTags);
+
+    return this.prisma.$transaction(async (tx) => {
+      // Serialize saves even before the first tag row exists.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${JSON.stringify(["product-storage-tags", productId, branchId])}, 0))`;
+
+      const key = { productId, branchId };
+      const current = await tx.productStorageTags.findUnique({
+        where: { productId_branchId: key },
+        select: { tags: true },
+      });
+      const previous = current?.tags ?? [];
+      if (JSON.stringify(previous) === JSON.stringify(tags)) return { productId, tags };
+
+      if (JSON.stringify(previous) !== JSON.stringify(expected)) {
+        throw new ConflictException({
+          message: "Vị trí vừa được cập nhật. Bấm Sửa để tiếp tục.",
+          tags: previous,
+        });
+      }
+
+      const branch = await tx.branch.findUnique({ where: { id: branchId }, select: { id: true } });
+      if (!branch) throw new NotFoundException("Không tìm thấy chi nhánh.");
+      const variant = await tx.productVariant.findFirst({
+        where: { productId },
+        orderBy: { id: "asc" },
+        select: { id: true },
+      });
+      if (!variant) throw new BadRequestException("Sản phẩm cần có ít nhất một SKU để ghi lịch sử kho.");
+
+      if (tags.length) {
+        await tx.productStorageTags.upsert({
+          where: { productId_branchId: key },
+          create: { ...key, tags },
+          update: { tags },
+        });
+      } else {
+        await tx.productStorageTags.delete({ where: { productId_branchId: key } });
+      }
+
+      await tx.inventoryMovement.create({
+        data: {
+          variantId: variant.id,
+          branchId,
+          type: InventoryMovementType.STORAGE_LOCATION,
+          qty: 0,
+          refType: "STORAGE_LOCATION",
+          refId: productId,
+          note: `Vị trí lưu kho: ${previous.join(", ") || "Chưa gắn"} → ${tags.join(", ") || "Chưa gắn"}`,
+          storageTagChange: {
+            previous,
+            tags,
+            actorId: this.getUserId(user) || null,
+            actorName: this.getUserDisplayName(user) || null,
+            actorEmail: this.getUserEmail(user) || null,
+          },
+        },
+      });
+      return { productId, tags };
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
   }
 
   private normalizeText(value: any) {
@@ -1396,6 +1497,11 @@ export class InventoryService {
   }
 
   private getActorFromMovementRow(row: any) {
+    if (row?.refType === "STORAGE_LOCATION" && row.storageTagChange) {
+      const { actorId, actorName, actorEmail } = row.storageTagChange;
+      return { id: actorId, name: actorName, email: actorEmail };
+    }
+
     const nestedCreatedBy = row?.createdBy || row?.actor || row?.staff || row?.user;
 
     const name =

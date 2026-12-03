@@ -67,6 +67,25 @@ export class InventoryController {
     return this.inventoryService.getInventory(req.user, branchId, productId);
   }
 
+  @Get("product-storage-tags")
+  @RequirePermissions("inventory.view")
+  getProductStorageTags(
+    @Query("branchId") branchId: string,
+    @Req() req: Request & { user?: any },
+  ) {
+    return this.inventoryService.getProductStorageTags(branchId, req.user);
+  }
+
+  @Patch("product-storage-tags/:productId")
+  @RequirePermissions("inventory.adjust")
+  updateProductStorageTags(
+    @Param("productId") productId: string,
+    @Body() body: { branchId?: string; tags?: unknown; previousTags?: unknown },
+    @Req() req: Request & { user?: any },
+  ) {
+    return this.inventoryService.updateProductStorageTags(productId, body, req.user);
+  }
+
   @Post("adjust")
   @RequirePermissions("inventory.adjust")
   async adjustInventory(

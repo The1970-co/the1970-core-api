@@ -37,6 +37,7 @@ model Product {
   createdAt            DateTime                    @default(now())
   updatedAt            DateTime                    @updatedAt
   categoryRel          Category?                   @relation(fields: [categoryId], references: [id])
+  storageTags          ProductStorageTags[]
   variants             ProductVariant[]
   purchaseReceiptItems PurchaseReceiptItem[]
   promotionProducts    PromotionProduct[]
@@ -87,6 +88,17 @@ model InventoryItem {
   @@index([variantId])
 }
 
+model ProductStorageTags {
+  productId String
+  branchId  String
+  tags      String[]
+  product   Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+  branch    Branch  @relation(fields: [branchId], references: [id], onDelete: Cascade)
+
+  @@id([productId, branchId])
+  @@index([branchId])
+}
+
 model InventoryMovement {
   id String @id @default(cuid())
 
@@ -102,6 +114,7 @@ model InventoryMovement {
   note    String?
   refType String?
   refId   String?
+  storageTagChange Json?
 
   createdById String?
   createdAt   DateTime @default(now())
@@ -586,6 +599,7 @@ model Branch {
   createdAt          DateTime            @default(now())
   updatedAt          DateTime            @updatedAt
   inventoryMovements InventoryMovement[]
+  productStorageTags ProductStorageTags[]
 
   importJobs             ImportJob[]
   purchaseReceipts       PurchaseReceipt[]
@@ -976,6 +990,7 @@ enum InventoryMovementType {
   TRANSFER_OUT
   TRANSFER_IN
   STOCKTAKE_ADJUST
+  STORAGE_LOCATION
 }
 
 enum SalesChannel {
