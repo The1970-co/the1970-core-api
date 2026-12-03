@@ -273,21 +273,23 @@ export class BusinessReportService implements OnModuleInit, OnModuleDestroy {
   // Product report uses the same fundamental fields as Dashboard product-created report:
   // Order.createdAt, cancellation by INTERNAL Order.status, OrderItem.qty/lineTotal,
   // and ProductVariant.productId to combine sizes/colors into the main product.
-  async productSnapshot(now = new Date(), requestedDay?: string) {
+  async productSnapshot(now = new Date(), requestedDay?: string, requestedEnd?: string) {
     const current=vnParts(now);
     const day = requestedDay || current.day;
+    const toDate = requestedEnd || day;
     const time = current.time;
     // Validate requested day; the endpoint supports viewing the report's original date.
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || Number.isNaN(Date.parse(`${day}T00:00:00Z`))) throw new BadRequestException('Ngày báo cáo không hợp lệ');
+    const valid = (d:string) => /^\d{4}-\d{2}-\d{2}$/.test(d) && Number.isFinite(Date.parse(d)) && new Date(d).toISOString().slice(0,10) === d;
+    if (!valid(day) || !valid(toDate) || day > toDate || toDate > current.day || Date.parse(toDate)-Date.parse(day)> 365*86400000) throw new BadRequestException('Khoảng ngày báo cáo không hợp lệ (tối đa 366 ngày)');
     const orders = await this.prisma.order.findMany({
-      where:{createdAt:{gte:vnUtc(day),lt:vnUtc(shiftDay(day,1))},status:{not:'CANCELLED'}},
+      where:{createdAt:{gte:vnUtc(day),lt:vnUtc(shiftDay(toDate,1))},status:{not:'CANCELLED'}},
       select:{
         id:true,salesChannel:true,finalAmount:true,
         items:{select:{qty:true,lineTotal:true,productName:true,sku:true,variantId:true,
-          variant:{select:{productId:true,product:{select:{name:true}}}}}},
+          variant:{select:{productId:true,costPrice:true,product:{select:{name:true}}}}}},
       },
     });
-    type ProductLine={productId:string|null;name:string;quantity:number;pos:number;facebook:number;other:number;revenue:number;orderIds:Set<string>};
+    type ProductLine={productId:string|null;name:string;quantity:number;pos:number;facebook:number;other:number;revenue:number;cost:number;missingCostQty:number;orderIds:Set<string>};
     const grouped=new Map<string,ProductLine>();
     for(const order of orders){
       const channel=String(order.salesChannel||'').toUpperCase();
@@ -300,15 +302,18 @@ export class BusinessReportService implements OnModuleInit, OnModuleDestroy {
         // When catalog relation is missing, group by the saved order-item product name.
         const key=productId?`product:${productId}`:`name:${name.toLocaleLowerCase('vi-VN')}`;
         let row=grouped.get(key);
-        if(!row){row={productId,name,quantity:0,pos:0,facebook:0,other:0,revenue:0,orderIds:new Set()};grouped.set(key,row);}
+        if(!row){row={productId,name,quantity:0,pos:0,facebook:0,other:0,revenue:0,cost:0,missingCostQty:0,orderIds:new Set()};grouped.set(key,row);}
         row.quantity+=qty;
         row[group]+=qty;
         row.revenue+=num(line.lineTotal);
+        const unitCost = Number(line.variant?.costPrice ?? 0);
+        if (Number.isFinite(unitCost) && unitCost > 0) row.cost += unitCost*qty;
+        else row.missingCostQty += qty;
         row.orderIds.add(order.id);
       }
     }
-    const products=[...grouped.values()].map(({orderIds,...r})=>({...r,orderCount:orderIds.size})).sort((a,b)=>b.quantity-a.quantity||b.revenue-a.revenue||a.name.localeCompare(b.name,'vi'));
-    return {day,time,productCount:products.length,orderCount:orders.length,quantity:products.reduce((s,x)=>s+x.quantity,0),revenue:products.reduce((s,x)=>s+x.revenue,0),products};
+    const products=[...grouped.values()].map(({orderIds,...r})=>({...r,cost:r.missingCostQty ? null : r.cost,orderCount:orderIds.size})).sort((a,b)=>b.quantity-a.quantity||b.revenue-a.revenue||a.name.localeCompare(b.name,'vi'));
+    return {day,fromDate:day,toDate,time,productCount:products.length,orderCount:orders.length,quantity:products.reduce((s,x)=>s+x.quantity,0),revenue:products.reduce((s,x)=>s+x.revenue,0),products};
   }
 
   private productPushBody(s:Awaited<ReturnType<BusinessReportService['productSnapshot']>>,topN:number){
@@ -325,9 +330,9 @@ export class BusinessReportService implements OnModuleInit, OnModuleDestroy {
     return [head,...lines,footer].join('\n');
   }
 
-  async productPreview(user:any, requestedDay?:string){
+  async productPreview(user:any, requestedDay?:string, requestedEnd?:string){
     this.owner(user);
-    const s=await this.productSnapshot(new Date(),requestedDay);
+    const s=await this.productSnapshot(new Date(),requestedDay,requestedEnd);
     const body=this.productPushBody(s,s.products.length);
     return {title:`Sản phẩm tạo đơn ${s.day} · ${s.time}`,body,snapshot:s};
   }
