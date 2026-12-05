@@ -27,17 +27,21 @@ export class WebsiteHomepageAdminController {
   @RequirePermissions("website.edit", "website.image.upload")
   @UseInterceptors(FileInterceptor("file", { limits: { fileSize: 50 * 1024 * 1024, files: 1 } }))
   async uploadVideo(@UploadedFile() file: Express.Multer.File) {
-    if (!file?.buffer?.length || !["video/mp4", "video/webm"].includes(file.mimetype)) {
-      throw new BadRequestException("Chỉ hỗ trợ video MP4 hoặc WebM (tối đa 50 MB).");
+    if (!file?.buffer?.length || !["video/mp4", "video/webm", "image/gif"].includes(file.mimetype)) {
+      throw new BadRequestException("Chỉ hỗ trợ MP4, WebM hoặc GIF (tối đa 50 MB).");
     }
     // Check container signatures before sending to the existing media provider.
     const b = file.buffer;
     const mp4 = b.length >= 12 && b.subarray(4, 8).toString("ascii") === "ftyp";
     const webm = b.length >= 4 && b.subarray(0, 4).equals(Buffer.from([0x1a, 0x45, 0xdf, 0xa3]));
-    if (!(file.mimetype === "video/mp4" ? mp4 : webm)) throw new BadRequestException("File video không hợp lệ.");
+    const gif = file.mimetype === "image/gif";
+    const gifSignature = ["GIF87a", "GIF89a"].includes(b.subarray(0, 6).toString("ascii"));
+    if (!(gif ? gifSignature : file.mimetype === "video/mp4" ? mp4 : webm)) {
+      throw new BadRequestException("File media không hợp lệ.");
+    }
     try {
       const result = await new Promise<{ secure_url: string }>((resolve, reject) => {
-        const stream = cloudinary.uploader.upload_stream({ folder: "the1970/homepage", resource_type: "video", allowed_formats: ["mp4", "webm"], timeout: 120000 }, (error, result) => {
+        const stream = cloudinary.uploader.upload_stream({ folder: "the1970/homepage", resource_type: gif ? "image" : "video", allowed_formats: gif ? ["gif"] : ["mp4", "webm"], timeout: 120000 }, (error, result) => {
           if (error || !result?.secure_url) reject(error || new Error("Missing video URL"));
           else resolve(result);
         });
@@ -46,7 +50,7 @@ export class WebsiteHomepageAdminController {
       });
       return { success: true, url: result.secure_url };
     } catch {
-      throw new BadGatewayException("Không tải được video lên Cloudinary. Kiểm tra dung lượng và cấu hình lưu trữ.");
+      throw new BadGatewayException("Không tải được media lên Cloudinary. Kiểm tra dung lượng và cấu hình lưu trữ.");
     }
   }
 

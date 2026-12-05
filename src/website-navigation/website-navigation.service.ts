@@ -1,3 +1,4 @@
+import { normalizeCollectionLayouts } from "./collection-layout";
 import { normalizeHeroPanel } from "./hero-panel";
 import { Injectable } from "@nestjs/common";
 import type { Prisma } from "@prisma/client";
@@ -64,6 +65,7 @@ export class WebsiteNavigationService {
     const rawBackground = this.text(settingsSource.siteBackgroundColor);
     const settings = {
       heroPanel: normalizeHeroPanel(settingsSource.heroPanel),
+      collectionLayouts: normalizeCollectionLayouts(settingsSource.collectionLayouts),
       siteBackgroundColor: /^#[0-9a-f]{6}$/i.test(rawBackground)
         ? rawBackground.toUpperCase()
         : DEFAULT_SETTINGS.siteBackgroundColor,
@@ -252,8 +254,8 @@ export class WebsiteNavigationService {
       where: { market: key },
     });
 
-    return this.normalizeConfig(
-      row?.publishedConfig || row?.draftConfig || EMPTY_CONFIG,
-    );
+    const config = this.normalizeConfig(row?.publishedConfig || row?.draftConfig || EMPTY_CONFIG);
+    if (!row?.publishedConfig) config.settings.collectionLayouts = {};
+    return config;
   }
 }
