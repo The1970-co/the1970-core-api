@@ -1,3 +1,4 @@
+import { readUsAddress } from "./us-address";
 import { BadRequestException, Injectable, ServiceUnavailableException } from "@nestjs/common";
 import { PrismaService } from "../prisma/prisma.service";
 import { WebsiteSettingsService } from "../website-settings/website-settings.service";
@@ -231,6 +232,39 @@ export class WebsiteCommerceService {
     });
   }
 
+  private async usCheckoutPrices(items: CheckoutItem[]) {
+    const config = await this.settings.get("INTERNATIONAL");
+    const payment = await this.settings.getPaymentOptions("INTERNATIONAL");
+    if (process.env.WEBSITE_US_CHECKOUT_ENABLED !== "true" || !config.cartEnabled || !config.checkoutEnabled || !payment.codEnabled) {
+      throw new BadRequestException("US checkout is not enabled.");
+    }
+    let usdPrices: Record<string,unknown>;
+    try { usdPrices = JSON.parse(process.env.WEBSITE_US_PRICES_BY_SKU || "{}"); }
+    catch { throw new BadRequestException("US pricing is unavailable."); }
+    if (!usdPrices || typeof usdPrices !== "object" || Array.isArray(usdPrices)) throw new BadRequestException("US pricing is unavailable.");
+    const priced = await this.priceItems(items);
+    const published = await this.prisma.websiteProduct.findMany({
+      where:{productId:{in:[...new Set(priced.map(item=>item.variant.product.id))]},status:"PUBLISHED",marketInternational:true},
+      select:{productId:true,colorKey:true},
+    });
+    return priced.map(item=>{
+      const color=`color:${(item.variant.color||"").trim().normalize("NFC").toLowerCase()}`;
+      const eligible=published.some(row=>row.productId===item.variant.product.id && (!row.colorKey || row.colorKey.trim().toLowerCase()===color));
+      const sku=item.variant.sku||"";
+      const usd=Object.prototype.hasOwnProperty.call(usdPrices,sku)?usdPrices[sku]:undefined;
+      if(!eligible || typeof usd!=="number" || !Number.isFinite(usd) || usd<=0 || usd>100000 || Math.abs(usd*100-Math.round(usd*100))>0.000001) {
+        throw new BadRequestException("An item is unavailable for US checkout.");
+      }
+      return {...item,unitPrice:usd,lineTotal:Math.round(usd*100)*item.qty/100};
+    });
+  }
+
+  async quoteUs(body: any) {
+    const items = await this.usCheckoutPrices(body?.items);
+    return { currency:"USD", items:items.map(item=>({variantId:item.variant.id,unitPrice:item.unitPrice})),
+      subtotal:Math.round(items.reduce((total,item)=>total+item.lineTotal,0)*100)/100 };
+  }
+
   async createOrder(body: any, accountCustomerId?: string) {
     const market = String(body?.market || "VN").trim().toUpperCase();
     if (!["VN", "INTERNATIONAL"].includes(market)) throw new BadRequestException("Thị trường không hợp lệ.");
@@ -251,12 +285,21 @@ export class WebsiteCommerceService {
       throw new BadRequestException("Thiếu họ tên, số điện thoại hoặc địa chỉ.");
     }
 
-    const address = market === "VN" ? await this.validateShippingAddress(body) : null;
+    const international = market === "INTERNATIONAL";
+    const usAddress = international && body?.country === "US" ? readUsAddress(body) : null;
+    const phoneDigits=phone.replace(/\D/g,"");
+    if(international && (!usAddress || !/^\+?[0-9(). -]+$/.test(phone) || !/^(?:1)?[2-9]\d{9}$/.test(phoneDigits) || paymentMethod!=="COD")) {
+      throw new BadRequestException("A valid US address, US phone number and configured payment are required.");
+    }
+    const address = international ? null : await this.validateShippingAddress(body);
     const branchId = await this.getWebsiteBranchId();
-    const priced = await this.priceItems(body?.items || []);
+    const priced = international ? await this.usCheckoutPrices(body?.items) : await this.priceItems(body?.items || []);
     const status = await this.customerStatus(phone, market);
-    const subtotal = priced.reduce((sum, x) => sum + x.lineTotal, 0);
-    const discountPercent = status.discountPercent;
+    const rawSubtotal = priced.reduce((sum, x) => sum + x.lineTotal, 0);
+    const subtotal = international ? Math.round(rawSubtotal*100)/100 : rawSubtotal;
+    if(international && body?.expectedSubtotal!==subtotal) throw new BadRequestException("US prices have changed. Refresh your quote.");
+
+    const discountPercent = international ? 0 : status.discountPercent;
     const discountAmount = Math.round((subtotal * discountPercent) / 100);
     const finalAmount = Math.max(0, subtotal - discountAmount);
 
@@ -319,12 +362,12 @@ export class WebsiteCommerceService {
         shippingEmail: String(body?.email || "").trim() || null,
         shippingAddressLine1: addressLine1,
         shippingAddressLine2: String(body?.addressLine2 || "").trim() || null,
-        shippingWard: address?.ward ?? (String(body?.ward || "").trim() || null),
-        shippingDistrict: address?.district ?? (String(body?.district || "").trim() || null),
-        shippingProvince: address?.province ?? (String(body?.province || "").trim() || null),
+        shippingWard: usAddress?.postalCode ?? address?.ward ?? null,
+        shippingDistrict: usAddress?.city ?? address?.district ?? null,
+        shippingProvince: usAddress?.state ?? address?.province ?? null,
         shippingGhnDistrictId: address?.districtId ?? null,
         shippingGhnWardCode: address?.wardCode ?? null,
-        shippingCountry: "Vietnam",
+        shippingCountry: usAddress ? "United States" : "Vietnam",
         items: {
           create: priced.map(({ variant, qty, unitPrice, lineTotal }) => ({
             variantId: variant.id,
@@ -353,6 +396,7 @@ export class WebsiteCommerceService {
       discountPercent,
       discountAmount,
       finalAmount,
+      currency: order.currency,
       paymentMethod,
       transfer: payosIntent ? payosStatus?.transfer || null : transfer,
       ...(payosIntent ? { payos: { code:payosIntent.code, token:payosIntent.token, ...payosStatus } } : {}),

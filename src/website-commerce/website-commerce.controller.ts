@@ -33,6 +33,11 @@ export class WebsiteCommerceController {
     return this.service.addressWards(provinceId, districtId);
   }
 
+  @Post("quote/us")
+  @HttpCode(200)
+  @Header("Cache-Control", "no-store, private")
+  quoteUs(@Body() body:any) { return this.service.quoteUs(body); }
+
   @UseGuards(CustomerJwtGuard)
   @Post("orders/account")
   createAccountOrder(@Body() body:any,@Req() req:any) { return this.service.createOrder(body,req.customer.customerId); }
