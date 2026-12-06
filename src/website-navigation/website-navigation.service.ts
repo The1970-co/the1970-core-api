@@ -1,3 +1,4 @@
+import { normalizePromoFields, promoLink, promoMedia } from "./menu-promo-model";
 import { normalizeCollectionLayouts } from "./collection-layout";
 import { normalizeHeroPanel } from "./hero-panel";
 import { Injectable } from "@nestjs/common";
@@ -169,7 +170,6 @@ export class WebsiteNavigationService {
                 )
               : [],
             promos: rawPromos
-              .slice(0, 2)
               .map(
                 (
                   promo: AnyObject,
@@ -179,12 +179,13 @@ export class WebsiteNavigationService {
                     this.text(promo?.id) ||
                     `promo-${itemIndex}-${promoIndex}`,
                   enabled: promo?.enabled !== false,
-                  imageUrl: this.text(promo?.imageUrl),
+                  ...normalizePromoFields(promo),
+                  imageUrl: promoMedia(promo?.imageUrl),
                   titleVi: this.text(promo?.titleVi),
                   titleEn: this.text(promo?.titleEn),
                   link:
-                    this.text(promo?.link) ||
-                    this.text(item?.link) ||
+                    promoLink(promo?.link) ||
+                    promoLink(item?.link) ||
                     "/",
                 }),
               ),
