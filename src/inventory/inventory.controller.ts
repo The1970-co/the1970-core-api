@@ -2,6 +2,8 @@ import {
   Body,
   Controller,
   Get,
+  Header,
+  StreamableFile,
   Patch,
   Post,
   Query,
@@ -67,8 +69,14 @@ export class InventoryController {
     return this.inventoryService.getInventory(req.user, branchId, productId);
   }
 
+  @Get("product-storage-tags/scope")
+  @RequirePermissions("products.view")
+  getStorageTagsScope(@Req() req: Request & { user?: any }) {
+    return this.inventoryService.getStorageTagsScope(req.user);
+  }
+
   @Get("product-storage-tags")
-  @RequirePermissions("inventory.view")
+  @RequirePermissions("products.view")
   getProductStorageTags(
     @Query("branchId") branchId: string,
     @Req() req: Request & { user?: any },
@@ -76,14 +84,39 @@ export class InventoryController {
     return this.inventoryService.getProductStorageTags(branchId, req.user);
   }
 
-  @Patch("product-storage-tags/:productId")
-  @RequirePermissions("inventory.adjust")
-  updateProductStorageTags(
+  @Get("product-storage-tags/:productId/photo")
+  @RequirePermissions("products.view")
+  @Header("Cache-Control", "private, no-store")
+  @Header("X-Content-Type-Options", "nosniff")
+  async getProductStoragePhoto(
     @Param("productId") productId: string,
-    @Body() body: { branchId?: string; tags?: unknown; previousTags?: unknown },
+    @Query("branchId") branchId: string,
     @Req() req: Request & { user?: any },
   ) {
-    return this.inventoryService.updateProductStorageTags(productId, body, req.user);
+    const photo = await this.inventoryService.getProductStoragePhoto(productId, branchId, req.user);
+    return new StreamableFile(Buffer.from(photo), { type: "image/jpeg" });
+  }
+
+  @Patch("product-storage-tags/:productId")
+  @RequirePermissions("products.view")
+  @UseInterceptors(FileInterceptor("photo", {
+    limits: { fileSize: 2 * 1024 * 1024, files: 1, fields: 1, fieldSize: 16 * 1024 },
+  }))
+  updateProductStorageTags(
+    @Param("productId") productId: string,
+    @Body() body: any,
+    @UploadedFile() photo: Express.Multer.File | undefined,
+    @Req() req: Request & { user?: any },
+  ) {
+    let update = body;
+    if (req.is("multipart/form-data")) {
+      try {
+        update = JSON.parse(body?.update);
+      } catch {
+        throw new BadRequestException("Dữ liệu vị trí lưu kho không hợp lệ.");
+      }
+    }
+    return this.inventoryService.updateProductStorageTags(productId, update, req.user, photo);
   }
 
   @Post("adjust")

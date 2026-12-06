@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   BadRequestException,
   ConflictException,
@@ -61,6 +62,13 @@ export class InventoryService {
     }
   }
 
+  getStorageTagsScope(user?: any) {
+    return {
+      branchId: this.resolveBranchIdFromUser(user) || "",
+      canSelectBranch: this.isOwner(user),
+    };
+  }
+
   private getStorageTagsBranch(requestedBranchId: unknown, user?: any) {
     const branchId = (typeof requestedBranchId === "string" && requestedBranchId.trim())
       || this.resolveBranchIdFromUser(user);
@@ -72,17 +80,52 @@ export class InventoryService {
   async getProductStorageTags(requestedBranchId: string, user?: any) {
     const branchId = this.getStorageTagsBranch(requestedBranchId, user);
     return this.prisma.productStorageTags.findMany({
-      where: { branchId, NOT: { tags: { isEmpty: true } } },
-      select: { productId: true, tags: true },
+      where: { branchId },
+      select: { productId: true, tags: true, photoVersion: true },
     });
+  }
+
+  async getProductStoragePhoto(productId: string, requestedBranchId: string, user?: any) {
+    const branchId = this.getStorageTagsBranch(requestedBranchId, user);
+    const location = await this.prisma.productStorageTags.findUnique({
+      where: { productId_branchId: { productId, branchId } },
+      select: { photo: true },
+    });
+    if (!location?.photo) throw new NotFoundException("Vị trí này chưa có ảnh.");
+    return location.photo;
   }
 
   async updateProductStorageTags(
     productId: string,
-    body: { branchId?: string; tags?: unknown; previousTags?: unknown },
+    body: {
+      branchId?: string;
+      tags?: unknown;
+      previousTags?: unknown;
+      previousPhotoVersion?: unknown;
+      removePhoto?: unknown;
+    },
     user?: any,
+    file?: Express.Multer.File,
   ) {
     const branchId = this.getStorageTagsBranch(body?.branchId, user);
+    const photo = file?.buffer;
+    if (file && (!photo || photo.length < 5 || photo.length > 2 * 1024 * 1024 ||
+      photo[0] !== 0xff || photo[1] !== 0xd8 || photo[2] !== 0xff ||
+      photo[photo.length - 2] !== 0xff || photo[photo.length - 1] !== 0xd9)) {
+      throw new BadRequestException("Ảnh vị trí cần ở định dạng JPEG, tối đa 2 MB.");
+    }
+    if ((body?.removePhoto !== undefined && typeof body.removePhoto !== "boolean") ||
+      (photo && body?.removePhoto) ||
+      (body?.previousPhotoVersion !== undefined && body.previousPhotoVersion !== null &&
+        (typeof body.previousPhotoVersion !== "string" || !/^[a-f0-9]{64}$/.test(body.previousPhotoVersion)))) {
+      throw new BadRequestException("Dữ liệu ảnh vị trí không hợp lệ.");
+    }
+    const changesPhoto = Boolean(photo || body?.removePhoto);
+    if (changesPhoto && body.previousPhotoVersion === undefined) {
+      throw new BadRequestException("Mở lại vị trí trước khi cập nhật ảnh.");
+    }
+    const uploadedVersion = photo ? createHash("sha256").update(photo).digest("hex") : null;
+
     const readTags = (value: unknown): string[] => {
       if (!Array.isArray(value) || value.length > 10 || value.some(
         (tag) => typeof tag !== "string" || tag.length > 80 || /[,\r\n]/.test(tag),
@@ -108,15 +151,22 @@ export class InventoryService {
       const key = { productId, branchId };
       const current = await tx.productStorageTags.findUnique({
         where: { productId_branchId: key },
-        select: { tags: true },
+        select: { tags: true, photoVersion: true },
       });
       const previous = current?.tags ?? [];
-      if (JSON.stringify(previous) === JSON.stringify(tags)) return { productId, tags };
+      const previousPhotoVersion = current?.photoVersion ?? null;
+      const photoVersion = changesPhoto ? uploadedVersion : previousPhotoVersion;
+      const photoChanged = photoVersion !== previousPhotoVersion;
+      const tagsChanged = JSON.stringify(previous) !== JSON.stringify(tags);
+      const result = { productId, tags, photoVersion };
+      if (!tagsChanged && !photoChanged) return result;
 
-      if (JSON.stringify(previous) !== JSON.stringify(expected)) {
+      if (JSON.stringify(previous) !== JSON.stringify(expected) ||
+          (changesPhoto && previousPhotoVersion !== body.previousPhotoVersion)) {
         throw new ConflictException({
           message: "Vị trí vừa được cập nhật. Bấm Sửa để tiếp tục.",
           tags: previous,
+          current: { productId, tags: previous, photoVersion: previousPhotoVersion },
         });
       }
 
@@ -129,16 +179,26 @@ export class InventoryService {
       });
       if (!variant) throw new BadRequestException("Sản phẩm cần có ít nhất một SKU để ghi lịch sử kho.");
 
-      if (tags.length) {
+      if (tags.length || photoVersion) {
+        const photoUpdate = photoChanged
+          ? { photo: photo ? new Uint8Array(photo) : null, photoVersion }
+          : {};
         await tx.productStorageTags.upsert({
           where: { productId_branchId: key },
-          create: { ...key, tags },
-          update: { tags },
+          create: { ...key, tags, ...photoUpdate },
+          update: { tags, ...photoUpdate },
         });
       } else {
         await tx.productStorageTags.delete({ where: { productId_branchId: key } });
       }
 
+      const notes: string[] = [];
+      if (tagsChanged) {
+        notes.push(`Vị trí lưu kho: ${previous.join(", ") || "Chưa gắn"} → ${tags.join(", ") || "Chưa gắn"}`);
+      }
+      if (photoChanged) {
+        notes.push(photoVersion ? (previousPhotoVersion ? "Đã thay ảnh vị trí" : "Đã gắn ảnh vị trí") : "Đã gỡ ảnh vị trí");
+      }
       await tx.inventoryMovement.create({
         data: {
           variantId: variant.id,
@@ -147,17 +207,19 @@ export class InventoryService {
           qty: 0,
           refType: "STORAGE_LOCATION",
           refId: productId,
-          note: `Vị trí lưu kho: ${previous.join(", ") || "Chưa gắn"} → ${tags.join(", ") || "Chưa gắn"}`,
+          note: notes.join(" · "),
           storageTagChange: {
             previous,
             tags,
+            previousPhotoVersion,
+            photoVersion,
             actorId: this.getUserId(user) || null,
             actorName: this.getUserDisplayName(user) || null,
             actorEmail: this.getUserEmail(user) || null,
           },
         },
       });
-      return { productId, tags };
+      return result;
     }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
   }
 

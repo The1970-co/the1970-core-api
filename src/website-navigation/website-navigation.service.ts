@@ -21,6 +21,12 @@ const DEFAULT_SETTINGS = {
   headerLogoUrl: "",
   headerLogoWidth: 118,
   headerLogoAlign: "LEFT",
+  headerLayout: "INLINE",
+  headerBrandHeight: 100,
+  headerMenuHeight: 48,
+  headerRowGap: 8,
+  headerMaxWidth: 1540,
+  headerMobileHeight: 62,
 };
 
 const EMPTY_CONFIG = {
@@ -110,6 +116,12 @@ export class WebsiteNavigationService {
       announcementLink: this.text(
         settingsSource.announcementLink,
       ),
+      headerLayout: settingsSource.headerLayout === "STACKED" ? "STACKED" : "INLINE",
+      headerBrandHeight: this.number(settingsSource.headerBrandHeight ?? DEFAULT_SETTINGS.headerBrandHeight, 64, 200, DEFAULT_SETTINGS.headerBrandHeight),
+      headerMenuHeight: this.number(settingsSource.headerMenuHeight ?? DEFAULT_SETTINGS.headerMenuHeight, 32, 100, DEFAULT_SETTINGS.headerMenuHeight),
+      headerRowGap: this.number(settingsSource.headerRowGap ?? DEFAULT_SETTINGS.headerRowGap, 0, 48, DEFAULT_SETTINGS.headerRowGap),
+      headerMaxWidth: this.number(settingsSource.headerMaxWidth ?? DEFAULT_SETTINGS.headerMaxWidth, 900, 2400, DEFAULT_SETTINGS.headerMaxWidth),
+      headerMobileHeight: this.number(settingsSource.headerMobileHeight ?? DEFAULT_SETTINGS.headerMobileHeight, 54, 100, DEFAULT_SETTINGS.headerMobileHeight),
       headerLogoUrl: this.text(settingsSource.headerLogoUrl),
       headerLogoWidth: this.number(
         settingsSource.headerLogoWidth,

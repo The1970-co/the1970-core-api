@@ -92,6 +92,8 @@ model ProductStorageTags {
   productId String
   branchId  String
   tags      String[]
+  photo        Bytes?
+  photoVersion String?
   product   Product @relation(fields: [productId], references: [id], onDelete: Cascade)
   branch    Branch  @relation(fields: [branchId], references: [id], onDelete: Cascade)
 
