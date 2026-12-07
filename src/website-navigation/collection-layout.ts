@@ -1,10 +1,11 @@
+import {normalizeFont} from "./font-library";
 export const collectionRatios = ["1:1", "4:5", "3:4", "8:10", "16:9"] as const;
 
 export const defaultCollectionLayout = {
-  actionFont: "sans" as "serif" | "sans",
+  actionFont: "sans" as string,
   actionSize: 11,
   quickTitleSize: 18,
-  cardFont: "serif" as "serif" | "sans",
+  cardFont: "serif" as string,
   cardTitleSize: 17,
   cardMobileTitleSize: 13,
   cardPriceSize: 14,
@@ -54,10 +55,10 @@ export function normalizeCollectionLayout(value: unknown): CollectionLayout {
     return Math.max(min, Math.min(max, Math.round(raw)));
   }
   return {
-    actionFont: layout.actionFont === "serif" ? "serif" : "sans",
+    actionFont: normalizeFont(layout.actionFont,"sans"),
     actionSize: number("actionSize", 9, 16, 11),
     quickTitleSize: number("quickTitleSize", 14, 30, 18),
-    cardFont: layout.cardFont === "sans" ? "sans" : "serif",
+    cardFont: normalizeFont(layout.cardFont,"serif"),
     cardTitleSize: number("cardTitleSize", 10, 28, 17),
     cardMobileTitleSize: number("cardMobileTitleSize", 10, 22, 13),
     cardPriceSize: number("cardPriceSize", 10, 22, 14),
