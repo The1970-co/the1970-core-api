@@ -92,13 +92,23 @@ model ProductStorageTags {
   productId String
   branchId  String
   tags      String[]
-  photo        Bytes?
-  photoVersion String?
+  photos    ProductStoragePhoto[]
   product   Product @relation(fields: [productId], references: [id], onDelete: Cascade)
   branch    Branch  @relation(fields: [branchId], references: [id], onDelete: Cascade)
 
   @@id([productId, branchId])
   @@index([branchId])
+}
+
+model ProductStoragePhoto {
+  productId String
+  branchId  String
+  id        String
+  position  Int
+  photo     Bytes
+  location  ProductStorageTags @relation(fields: [productId, branchId], references: [productId, branchId], onDelete: Cascade)
+
+  @@id([productId, branchId, id])
 }
 
 model InventoryMovement {

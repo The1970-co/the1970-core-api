@@ -81,18 +81,25 @@ export class InventoryService {
     const branchId = this.getStorageTagsBranch(requestedBranchId, user);
     return this.prisma.productStorageTags.findMany({
       where: { branchId },
-      select: { productId: true, tags: true, photoVersion: true },
-    });
+      select: {
+        productId: true,
+        tags: true,
+        photos: { orderBy: { position: "asc" }, select: { id: true } },
+      },
+    }).then((rows) => rows.map(({ productId, tags, photos }) => ({
+      productId, tags, photoIds: photos.map(({ id }) => id), photoVersion: photos[0]?.id ?? null,
+    })));
   }
 
-  async getProductStoragePhoto(productId: string, requestedBranchId: string, user?: any) {
+  async getProductStoragePhoto(productId: string, requestedBranchId: string, user?: any, photoId?: string) {
     const branchId = this.getStorageTagsBranch(requestedBranchId, user);
-    const location = await this.prisma.productStorageTags.findUnique({
-      where: { productId_branchId: { productId, branchId } },
+    const row = await this.prisma.productStoragePhoto.findFirst({
+      where: { productId, branchId, ...(photoId === undefined ? {} : { id: photoId }) },
+      orderBy: { position: "asc" },
       select: { photo: true },
     });
-    if (!location?.photo) throw new NotFoundException("Vị trí này chưa có ảnh.");
-    return location.photo;
+    if (!row) throw new NotFoundException("Không tìm thấy ảnh vị trí.");
+    return row.photo;
   }
 
   async updateProductStorageTags(
@@ -101,30 +108,41 @@ export class InventoryService {
       branchId?: string;
       tags?: unknown;
       previousTags?: unknown;
+      previousPhotoIds?: unknown;
+      removePhotoIds?: unknown;
       previousPhotoVersion?: unknown;
       removePhoto?: unknown;
     },
     user?: any,
-    file?: Express.Multer.File,
+    files: Express.Multer.File[] = [],
   ) {
     const branchId = this.getStorageTagsBranch(body?.branchId, user);
-    const photo = file?.buffer;
-    if (file && (!photo || photo.length < 5 || photo.length > 2 * 1024 * 1024 ||
-      photo[0] !== 0xff || photo[1] !== 0xd8 || photo[2] !== 0xff ||
-      photo[photo.length - 2] !== 0xff || photo[photo.length - 1] !== 0xd9)) {
-      throw new BadRequestException("Ảnh vị trí cần ở định dạng JPEG, tối đa 2 MB.");
+    if (files.length > 10) throw new BadRequestException("Tối đa 10 ảnh vị trí.");
+    const uploads = new Map<string, Uint8Array<ArrayBuffer>>();
+    for (const file of files) {
+      const photo = file.buffer;
+      if (!photo || photo.length < 5 || photo.length > 2 * 1024 * 1024 ||
+          photo[0] !== 0xff || photo[1] !== 0xd8 || photo[2] !== 0xff ||
+          photo[photo.length - 2] !== 0xff || photo[photo.length - 1] !== 0xd9) {
+        throw new BadRequestException("Ảnh vị trí cần ở định dạng JPEG, tối đa 2 MB mỗi ảnh.");
+      }
+      uploads.set(createHash("sha256").update(photo).digest("hex"), new Uint8Array(photo));
     }
-    if ((body?.removePhoto !== undefined && typeof body.removePhoto !== "boolean") ||
-      (photo && body?.removePhoto) ||
-      (body?.previousPhotoVersion !== undefined && body.previousPhotoVersion !== null &&
-        (typeof body.previousPhotoVersion !== "string" || !/^[a-f0-9]{64}$/.test(body.previousPhotoVersion)))) {
-      throw new BadRequestException("Dữ liệu ảnh vị trí không hợp lệ.");
-    }
-    const changesPhoto = Boolean(photo || body?.removePhoto);
-    if (changesPhoto && body.previousPhotoVersion === undefined) {
+    const readPhotoIds = (value: unknown): string[] => {
+      if (!Array.isArray(value) || value.length > 10 || value.some(
+        (id) => typeof id !== "string" || !/^(?:[a-f0-9]{32}|[a-f0-9]{64})$/.test(id),
+      )) {
+        throw new BadRequestException("Danh sách ảnh vị trí không hợp lệ.");
+      }
+      return [...new Set(value)];
+    };
+    const expectedPhotoIds = body?.previousPhotoIds === undefined ? undefined : readPhotoIds(body.previousPhotoIds);
+    const removePhotoIds = body?.removePhotoIds === undefined ? [] : readPhotoIds(body.removePhotoIds);
+    const changesPhotos = uploads.size > 0 || removePhotoIds.length > 0 || body?.removePhoto === true;
+    if (changesPhotos && expectedPhotoIds === undefined &&
+        (body?.previousPhotoVersion === undefined || uploads.size > 1 || removePhotoIds.length > 0)) {
       throw new BadRequestException("Mở lại vị trí trước khi cập nhật ảnh.");
     }
-    const uploadedVersion = photo ? createHash("sha256").update(photo).digest("hex") : null;
 
     const readTags = (value: unknown): string[] => {
       if (!Array.isArray(value) || value.length > 10 || value.some(
@@ -151,24 +169,42 @@ export class InventoryService {
       const key = { productId, branchId };
       const current = await tx.productStorageTags.findUnique({
         where: { productId_branchId: key },
-        select: { tags: true, photoVersion: true },
+        select: {
+          tags: true,
+          photos: { orderBy: { position: "asc" }, select: { id: true, position: true } },
+        },
       });
       const previous = current?.tags ?? [];
-      const previousPhotoVersion = current?.photoVersion ?? null;
-      const photoVersion = changesPhoto ? uploadedVersion : previousPhotoVersion;
-      const photoChanged = photoVersion !== previousPhotoVersion;
+      const previousPhotos = current?.photos ?? [];
+      const previousPhotoIds = previousPhotos.map(({ id }) => id);
+      const currentResult = { productId, tags: previous, photoIds: previousPhotoIds, photoVersion: previousPhotoIds[0] ?? null };
+      const conflict = () => new ConflictException({
+        message: "Vị trí vừa được cập nhật. Bấm Sửa để tiếp tục.",
+        tags: previous,
+        current: currentResult,
+      });
+
+      const legacyEdit = changesPhotos && expectedPhotoIds === undefined;
+      if (legacyEdit && previousPhotoIds.length > 1) {
+        throw new BadRequestException("Cập nhật giao diện để chỉnh vị trí có nhiều ảnh.");
+      }
+      const remove = new Set(legacyEdit ? previousPhotoIds : removePhotoIds);
+      const kept = previousPhotoIds.filter((id) => !remove.has(id) || uploads.has(id));
+      const additions = [...uploads].filter(([id]) => !kept.includes(id));
+      const photoIds = [...kept, ...additions.map(([id]) => id)];
+      const removedIds = previousPhotoIds.filter((id) => !photoIds.includes(id));
+      const photosChanged = additions.length > 0 || removedIds.length > 0;
       const tagsChanged = JSON.stringify(previous) !== JSON.stringify(tags);
-      const result = { productId, tags, photoVersion };
-      if (!tagsChanged && !photoChanged) return result;
+      const result = { productId, tags, photoIds, photoVersion: photoIds[0] ?? null };
+      if (!tagsChanged && !photosChanged) return result;
 
       if (JSON.stringify(previous) !== JSON.stringify(expected) ||
-          (changesPhoto && previousPhotoVersion !== body.previousPhotoVersion)) {
-        throw new ConflictException({
-          message: "Vị trí vừa được cập nhật. Bấm Sửa để tiếp tục.",
-          tags: previous,
-          current: { productId, tags: previous, photoVersion: previousPhotoVersion },
-        });
+          (changesPhotos && (legacyEdit
+            ? currentResult.photoVersion !== body.previousPhotoVersion
+            : JSON.stringify(previousPhotoIds) !== JSON.stringify(expectedPhotoIds)))) {
+        throw conflict();
       }
+      if (photoIds.length > 10) throw new BadRequestException("Tối đa 10 ảnh vị trí.");
 
       const branch = await tx.branch.findUnique({ where: { id: branchId }, select: { id: true } });
       if (!branch) throw new NotFoundException("Không tìm thấy chi nhánh.");
@@ -179,15 +215,21 @@ export class InventoryService {
       });
       if (!variant) throw new BadRequestException("Sản phẩm cần có ít nhất một SKU để ghi lịch sử kho.");
 
-      if (tags.length || photoVersion) {
-        const photoUpdate = photoChanged
-          ? { photo: photo ? new Uint8Array(photo) : null, photoVersion }
-          : {};
+      if (tags.length || photoIds.length) {
         await tx.productStorageTags.upsert({
           where: { productId_branchId: key },
-          create: { ...key, tags, ...photoUpdate },
-          update: { tags, ...photoUpdate },
+          create: { ...key, tags },
+          update: { tags },
         });
+        if (removedIds.length) {
+          await tx.productStoragePhoto.deleteMany({ where: { ...key, id: { in: removedIds } } });
+        }
+        if (additions.length) {
+          const start = (previousPhotos[previousPhotos.length - 1]?.position ?? -1) + 1;
+          await tx.productStoragePhoto.createMany({
+            data: additions.map(([id, photo], index) => ({ ...key, id, photo, position: start + index })),
+          });
+        }
       } else {
         await tx.productStorageTags.delete({ where: { productId_branchId: key } });
       }
@@ -196,9 +238,8 @@ export class InventoryService {
       if (tagsChanged) {
         notes.push(`Vị trí lưu kho: ${previous.join(", ") || "Chưa gắn"} → ${tags.join(", ") || "Chưa gắn"}`);
       }
-      if (photoChanged) {
-        notes.push(photoVersion ? (previousPhotoVersion ? "Đã thay ảnh vị trí" : "Đã gắn ảnh vị trí") : "Đã gỡ ảnh vị trí");
-      }
+      if (additions.length) notes.push(`Đã gắn ${additions.length} ảnh vị trí`);
+      if (removedIds.length) notes.push(`Đã gỡ ${removedIds.length} ảnh vị trí`);
       await tx.inventoryMovement.create({
         data: {
           variantId: variant.id,
@@ -211,8 +252,8 @@ export class InventoryService {
           storageTagChange: {
             previous,
             tags,
-            previousPhotoVersion,
-            photoVersion,
+            previousPhotoIds,
+            photoIds,
             actorId: this.getUserId(user) || null,
             actorName: this.getUserDisplayName(user) || null,
             actorEmail: this.getUserEmail(user) || null,

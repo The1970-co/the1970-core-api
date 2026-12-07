@@ -18,6 +18,7 @@ import {
 import {
   FileInterceptor,
   FileFieldsInterceptor,
+  FilesInterceptor,
 } from "@nestjs/platform-express";
 import { Request } from "express";
 import { JwtGuard } from "../auth/jwt.guard";
@@ -91,21 +92,22 @@ export class InventoryController {
   async getProductStoragePhoto(
     @Param("productId") productId: string,
     @Query("branchId") branchId: string,
+    @Query("photoId") photoId: string | undefined,
     @Req() req: Request & { user?: any },
   ) {
-    const photo = await this.inventoryService.getProductStoragePhoto(productId, branchId, req.user);
+    const photo = await this.inventoryService.getProductStoragePhoto(productId, branchId, req.user, photoId);
     return new StreamableFile(Buffer.from(photo), { type: "image/jpeg" });
   }
 
   @Patch("product-storage-tags/:productId")
   @RequirePermissions("products.view")
-  @UseInterceptors(FileInterceptor("photo", {
-    limits: { fileSize: 2 * 1024 * 1024, files: 1, fields: 1, fieldSize: 16 * 1024 },
+  @UseInterceptors(FilesInterceptor("photo", 10, {
+    limits: { fileSize: 2 * 1024 * 1024, files: 10, fields: 1, fieldSize: 16 * 1024 },
   }))
   updateProductStorageTags(
     @Param("productId") productId: string,
     @Body() body: any,
-    @UploadedFile() photo: Express.Multer.File | undefined,
+    @UploadedFiles() photos: Express.Multer.File[] | undefined,
     @Req() req: Request & { user?: any },
   ) {
     let update = body;
@@ -116,7 +118,7 @@ export class InventoryController {
         throw new BadRequestException("Dữ liệu vị trí lưu kho không hợp lệ.");
       }
     }
-    return this.inventoryService.updateProductStorageTags(productId, update, req.user, photo);
+    return this.inventoryService.updateProductStorageTags(productId, update, req.user, photos);
   }
 
   @Post("adjust")
