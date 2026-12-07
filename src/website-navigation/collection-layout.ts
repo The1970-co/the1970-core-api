@@ -1,6 +1,18 @@
 export const collectionRatios = ["1:1", "4:5", "3:4", "8:10", "16:9"] as const;
 
 export const defaultCollectionLayout = {
+  actionFont: "sans" as "serif" | "sans",
+  actionSize: 11,
+  quickTitleSize: 18,
+  cardFont: "serif" as "serif" | "sans",
+  cardTitleSize: 17,
+  cardMobileTitleSize: 13,
+  cardPriceSize: 14,
+  cardAction: "icon" as "icon" | "text" | "off",
+  quickAction: "icon" as "icon" | "text" | "off",
+  showSwatches: true,
+  showWishlist: true,
+  showFilters: true,
   desktopColumns: 3,
   mobileColumns: 2,
   ratio: "4:5" as (typeof collectionRatios)[number],
@@ -42,6 +54,18 @@ export function normalizeCollectionLayout(value: unknown): CollectionLayout {
     return Math.max(min, Math.min(max, Math.round(raw)));
   }
   return {
+    actionFont: layout.actionFont === "serif" ? "serif" : "sans",
+    actionSize: number("actionSize", 9, 16, 11),
+    quickTitleSize: number("quickTitleSize", 14, 30, 18),
+    cardFont: layout.cardFont === "sans" ? "sans" : "serif",
+    cardTitleSize: number("cardTitleSize", 10, 28, 17),
+    cardMobileTitleSize: number("cardMobileTitleSize", 10, 22, 13),
+    cardPriceSize: number("cardPriceSize", 10, 22, 14),
+    cardAction: layout.cardAction === "off" || layout.cardAction === "text" ? layout.cardAction : "icon",
+    quickAction: layout.quickAction === "off" || layout.quickAction === "text" ? layout.quickAction : "icon",
+    showSwatches: layout.showSwatches !== false,
+    showWishlist: layout.showWishlist !== false,
+    showFilters: layout.showFilters !== false,
     desktopColumns: number("desktopColumns", 2, 6, 3),
     mobileColumns: number("mobileColumns", 1, 3, 2),
     ratio: collectionRatios.find(ratio => ratio === layout.ratio) ?? "4:5",
