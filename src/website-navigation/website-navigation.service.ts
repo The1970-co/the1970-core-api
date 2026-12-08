@@ -1,7 +1,7 @@
 import { normalizePromoFields, promoLink, promoMedia } from "./menu-promo-model";
 import { normalizeCollectionLayouts } from "./collection-layout";
 import { normalizeHeroPanel } from "./hero-panel";
-import { Injectable } from "@nestjs/common";
+import { Injectable, BadRequestException, ConflictException } from "@nestjs/common";
 import type { Prisma } from "@prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
 
@@ -220,6 +220,23 @@ export class WebsiteNavigationService {
     return this.normalizeConfig(value) as Prisma.InputJsonValue;
   }
 
+  async saveScope(market:string|undefined,scope:string,config:unknown,publish=false){
+    if(!["menu","collections","settings"].includes(scope))throw new BadRequestException("Phạm vi cấu hình không hợp lệ.");
+    if(!config||typeof config!=="object"||Array.isArray(config))throw new BadRequestException("Cấu hình không hợp lệ.");
+    const row=await this.getAdmin(market);
+    const incoming=config as AnyObject;
+    const merge=(raw:unknown)=>{
+      const base=this.normalizeConfig(raw) as AnyObject;
+      if(scope==="menu"){if(!Array.isArray(incoming.items))throw new BadRequestException("Danh sách menu không hợp lệ.");return {...base,items:incoming.items};}
+      if(scope==="collections")return {...base,settings:{...base.settings,collectionLayouts:{...base.settings.collectionLayouts,...normalizeCollectionLayouts(incoming.settings?.collectionLayouts)}}};
+      const {collectionLayouts:_,...settings}=incoming.settings||{};
+      return {...base,settings:{...base.settings,...settings}};
+    };
+    const draft=this.json(merge(row.draftConfig));
+    const live=publish?this.json(merge(row.publishedConfig||EMPTY_CONFIG)):undefined;
+    const result=await this.prisma.websiteNavigation.updateMany({where:{market:row.market,updatedAt:row.updatedAt},data:{draftConfig:draft,...(live?{publishedConfig:live,publishedAt:new Date()}: {})}});
+    if(!result.count)throw new ConflictException("Cấu hình vừa thay đổi. Tải lại trước khi lưu.");return this.getAdmin(row.market);
+  }
   async getAdmin(market?: string) {
     const key = this.market(market);
 

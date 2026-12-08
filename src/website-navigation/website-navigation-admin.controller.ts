@@ -3,6 +3,7 @@ import {
   Controller,
   Get,
   Patch,
+  Param,
   Post,
   Query,
   UseGuards,
@@ -17,6 +18,12 @@ import { WebsiteNavigationService } from "./website-navigation.service";
 export class WebsiteNavigationAdminController {
   constructor(private readonly service: WebsiteNavigationService) {}
 
+  @Patch("scope/:scope")
+  @RequirePermissions("website.edit")
+  saveScope(@Param("scope") scope:string,@Query("market") market:string|undefined,@Body() body:any){return this.service.saveScope(market,scope,body?.config);}
+  @Post("scope/:scope/publish")
+  @RequirePermissions("website.publish", "website.edit")
+  publishScope(@Param("scope") scope:string,@Query("market") market:string|undefined,@Body() body:any){return this.service.saveScope(market,scope,body?.config,true);}
   @Get()
   @RequirePermissions("website.view")
   get(@Query("market") market?: string) {

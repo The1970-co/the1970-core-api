@@ -7,6 +7,7 @@ import {
   Controller,
   Get,
   Patch,
+  Param,
   Post,
   Query,
   UseGuards,
@@ -54,6 +55,27 @@ export class WebsiteHomepageAdminController {
     }
   }
 
+  @Get("landing")
+  @RequirePermissions("website.view")
+  listLanding(){return this.service.listLanding();}
+  @Post("landing")
+  @RequirePermissions("website.edit")
+  createLanding(@Body() body:any){return this.service.createLanding(String(body?.slug||""),String(body?.title||""));}
+  @Get("landing/:slug")
+  @RequirePermissions("website.view")
+  getLanding(@Param("slug") slug:string){return this.service.getLanding(slug);}
+  @Patch("landing/:slug")
+  @RequirePermissions("website.edit")
+  saveLanding(@Param("slug") slug:string,@Body() body:any){return this.service.saveLanding(slug,body?.config);}
+  @Post("landing/:slug/publish")
+  @RequirePermissions("website.publish", "website.edit")
+  publishLanding(@Param("slug") slug:string){return this.service.publishLanding(slug);}
+  @Patch("detail")
+  @RequirePermissions("website.edit")
+  saveDetail(@Query("market") market:string|undefined,@Body() body:any){return this.service.saveDetail(market,body?.config);}
+  @Post("detail/publish")
+  @RequirePermissions("website.publish", "website.edit")
+  publishDetail(@Query("market") market:string|undefined,@Body() body:any){return this.service.saveDetail(market,body?.config,true);}
   @Get()
   @RequirePermissions("website.view")
   get(@Query("market") market?: string) {

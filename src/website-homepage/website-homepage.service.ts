@@ -1,4 +1,4 @@
-import { Injectable } from "@nestjs/common";
+import { Injectable, BadRequestException, NotFoundException, ConflictException } from "@nestjs/common";
 import type { Prisma } from "@prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
 
@@ -23,7 +23,9 @@ export class WebsiteHomepageService {
   constructor(private readonly prisma: PrismaService) {}
 
   private market(value?: string) {
-    return String(value || "VN").trim().toUpperCase() || "VN";
+    const key = String(value || "VN").trim().toUpperCase() || "VN";
+    if (key.startsWith("LANDING:")) throw new BadRequestException("Dùng API Landing Page.");
+    return key;
   }
 
   private text(value: unknown) {
@@ -205,6 +207,45 @@ export class WebsiteHomepageService {
     ) as Prisma.InputJsonValue;
   }
 
+  private landingKey(slug: string) {
+    if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug) || slug.length > 80) throw new BadRequestException("Slug không hợp lệ.");
+    return `LANDING:${slug}`;
+  }
+  async listLanding() {
+    const rows = await this.prisma.websiteHomepage.findMany({where:{market:{startsWith:"LANDING:"}},orderBy:{updatedAt:"desc"}});
+    return rows.map(row=>({slug:row.market.slice(8), title:String((row.draftConfig as AnyObject)?.pageTitle||row.market.slice(8)),publishedAt:row.publishedAt,updatedAt:row.updatedAt}));
+  }
+  async createLanding(slug:string,title:string) {
+    const key=this.landingKey(slug);
+    try {return await this.prisma.websiteHomepage.create({data:{market:key,draftConfig:this.json({version:3,blocks:[],pageTitle:String(title||slug).slice(0,200)})}});}
+    catch(e){if((e as {code?:string}).code==="P2002")throw new ConflictException("Đường dẫn đã tồn tại.");throw e;}
+  }
+  async getLanding(slug:string) {
+    const row=await this.prisma.websiteHomepage.findUnique({where:{market:this.landingKey(slug)}});
+    if(!row)throw new NotFoundException("Không tìm thấy trang.");return row;
+  }
+  async saveLanding(slug:string,config:unknown) {
+    const row=await this.getLanding(slug);
+    const next=this.normalizeConfig(config) as AnyObject;delete next.productDetailConfig;
+    return this.prisma.websiteHomepage.update({where:{market:row.market},data:{draftConfig:this.json(next)}});
+  }
+  async publishLanding(slug:string) {
+    const row=await this.getLanding(slug);
+    return this.prisma.websiteHomepage.update({where:{market:row.market},data:{publishedConfig:this.json(row.draftConfig),publishedAt:new Date()}});
+  }
+  async publicLanding(slug:string) {
+    const row=await this.getLanding(slug);if(!row.publishedConfig||!row.publishedAt)throw new NotFoundException("Trang chưa xuất bản.");
+    return this.normalizeConfig(row.publishedConfig);
+  }
+  // Update only the PDP field, without publishing pending homepage edits.
+  async saveDetail(market:string|undefined,detail:unknown,publish=false) {
+    if(!detail||typeof detail!=="object"||Array.isArray(detail))throw new BadRequestException("Cấu hình không hợp lệ.");
+    const row=await this.getAdmin(market);
+    const draft={...(row.draftConfig as AnyObject),productDetailConfig:detail};
+    const live={...((row.publishedConfig||EMPTY_CONFIG) as AnyObject),productDetailConfig:detail};
+    const changed=await this.prisma.websiteHomepage.updateMany({where:{market:row.market,updatedAt:row.updatedAt},data:{draftConfig:this.json(draft),...(publish?{publishedConfig:this.json(live),publishedAt:new Date()}: {})}});
+    if(!changed.count)throw new ConflictException("Cấu hình vừa thay đổi. Tải lại trước khi lưu.");return {success:true};
+  }
   async getAdmin(market?: string) {
     const key = this.market(market);
 
@@ -223,36 +264,28 @@ export class WebsiteHomepageService {
     config: unknown,
   ) {
     const key = this.market(market);
-    const normalized = this.json(config);
-
-    return this.prisma.websiteHomepage.upsert({
-      where: { market: key },
-      create: {
-        market: key,
-        draftConfig: normalized,
-      },
-      update: {
-        draftConfig: normalized,
-      },
-    });
+    const row=await this.getAdmin(key);
+    const next=this.normalizeConfig(config) as AnyObject;
+    const detail=(row.draftConfig as AnyObject)?.productDetailConfig;
+    if(detail!==undefined)next.productDetailConfig=detail;else delete next.productDetailConfig;
+    const normalized=this.json(next);
+    const changed=await this.prisma.websiteHomepage.updateMany({where:{market:key,updatedAt:row.updatedAt},data:{draftConfig:normalized}});
+    if(!changed.count)throw new ConflictException("Cấu hình vừa thay đổi. Tải lại trước khi lưu.");
+    return this.getAdmin(key);
   }
 
   async publish(market?: string) {
     const key = this.market(market);
     const row = await this.getAdmin(key);
 
-    const normalized = this.json(
-      row.draftConfig,
-    );
+    const next=this.normalizeConfig(row.draftConfig) as AnyObject;
+    const detail=(row.publishedConfig as AnyObject|null)?.productDetailConfig;
+    if(detail!==undefined)next.productDetailConfig=detail;else delete next.productDetailConfig;
+    const normalized=this.json(next);
 
-    return this.prisma.websiteHomepage.update({
-      where: { market: key },
-      data: {
-        draftConfig: normalized,
-        publishedConfig: normalized,
-        publishedAt: new Date(),
-      },
-    });
+    const result=await this.prisma.websiteHomepage.updateMany({where:{market:key,updatedAt:row.updatedAt},data:{publishedConfig:normalized,publishedAt:new Date()}});
+    if(!result.count)throw new ConflictException("Cấu hình vừa thay đổi. Tải lại trước khi xuất bản.");
+    return this.getAdmin(key);
   }
 
   async publicConfig(market?: string) {
