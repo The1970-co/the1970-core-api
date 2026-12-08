@@ -213,7 +213,7 @@ export class WebsiteHomepageService {
   }
   async listLanding() {
     const rows = await this.prisma.websiteHomepage.findMany({where:{market:{startsWith:"LANDING:"}},orderBy:{updatedAt:"desc"}});
-    return rows.map(row=>({slug:row.market.slice(8), title:String((row.draftConfig as AnyObject)?.pageTitle||row.market.slice(8)),publishedAt:row.publishedAt,updatedAt:row.updatedAt}));
+    return rows.map(row=>{const cfg=(row.draftConfig||row.publishedConfig||{}) as AnyObject;const blocks=(Array.isArray(cfg.blocks)?cfg.blocks:[]).filter((b:AnyObject)=>b.enabled!==false);const items=blocks.flatMap((b:AnyObject)=>Array.isArray(b.items)?b.items:[]).filter((i:AnyObject)=>i.enabled!==false);const image=items.flatMap((i:AnyObject)=>Array.isArray(i.images)?i.images:[]).find((i:AnyObject)=>i.url)?.url;const video=items.find((i:AnyObject)=>i.videoUrl||i.videoUrls?.some(Boolean));const campaign=cfg.campaign||{};const coverUrl=campaign.backgroundUrl||image||video?.videoUrl||video?.videoUrls?.find(Boolean)||"";const coverType=campaign.backgroundUrl?campaign.backgroundUrlType==="video"?"video":"image":image?"image":"video";return {slug:row.market.slice(8),title:String(cfg.pageTitle||row.market.slice(8)),publishedAt:row.publishedAt,updatedAt:row.updatedAt,coverUrl,coverType,backgroundColor:campaign.backgroundColor||"",blockCount:blocks.length,previewImages:items.flatMap((i:AnyObject)=>Array.isArray(i.images)?i.images:[]).map((i:AnyObject)=>i.url).filter(Boolean).slice(0,3)};});
   }
   async createLanding(slug:string,title:string) {
     const key=this.landingKey(slug);
