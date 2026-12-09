@@ -43,6 +43,7 @@ import { WebsiteNavigationModule } from "./website-navigation/website-navigation
 import { WebsiteSettingsModule } from "./website-settings/website-settings.module";
 import { WebsiteCommerceModule } from "./website-commerce/website-commerce.module";
 import { BusinessReportModule } from "./business-report/business-report.module";
+import { WebsiteInspirationModule } from './website-inspiration/website-inspiration.module';
 
 @Module({
   imports: [
@@ -90,6 +91,7 @@ import { BusinessReportModule } from "./business-report/business-report.module";
     WebsiteSettingsModule,
     WebsiteCommerceModule,
     BusinessReportModule,
+    WebsiteInspirationModule,
   ],
 })
 export class AppModule {}

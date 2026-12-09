@@ -1,0 +1,31 @@
+import {Controller,Get,Post,Patch,Body,Param,Query,UseGuards} from '@nestjs/common';
+import {JwtGuard} from '../auth/jwt.guard';
+import {PermissionGuard} from '../auth/guards/permission.guard';
+import {RequirePermissions} from '../auth/decorators/require-permissions.decorator';
+import {WebsiteInspirationService} from './website-inspiration.service';
+const offset=(v?:string)=>Math.max(0,Math.min(100000,Math.floor(Number(v)||0)));
+@Controller('website/inspiration')
+@UseGuards(JwtGuard,PermissionGuard)
+export class WebsiteInspirationAdminController{
+ constructor(private s:WebsiteInspirationService){}
+ @Get('settings') @RequirePermissions('website.view') settings(){return this.s.appearance();}
+ @Post('settings') @RequirePermissions('website.edit') saveSettings(@Body() b:any){return this.s.saveAppearance(b?.config,false);}
+ @Post('settings/publish') @RequirePermissions('website.edit','website.publish') publishSettings(@Body() b:any){return this.s.saveAppearance(b?.config,true);}
+ @Get('status') @RequirePermissions('website.view') status(){return this.s.status();}
+ @Get('products') @RequirePermissions('website.view') products(@Query('q') q?:string){return this.s.searchProducts(q||'');}
+ @Get() @RequirePermissions('website.view') list(@Query('offset') o?:string){return this.s.adminList(offset(o));}
+ @Post('sync') @RequirePermissions('website.edit') sync(@Body() b:any){return this.s.start(b?.history===true?'history':'sync');}
+ @Post('index') @RequirePermissions('website.edit') index(@Body() b:any){return this.s.start(b?.all===true?'indexAll':'index');}
+ @Post('analyze') @RequirePermissions('website.edit') analyze(@Body() b:any){return this.s.start(b?.review===true?'reviewAll':b?.all===true?'analyzeAll':'analyze');}
+ @Post('run-all') @RequirePermissions('website.edit') runAll(){return this.s.start('all');}
+ @Post('errors') @RequirePermissions('website.edit') errors(){return this.s.start('errors');}
+ @Post('stop') @RequirePermissions('website.edit') stop(){return this.s.stop();}
+ @Patch(':id') @RequirePermissions('website.edit','website.publish') approve(@Param('id') id:string,@Body() b:any){return this.s.approve(id,b?.ids,b?.visible);}
+ @Post(':id/retry') @RequirePermissions('website.edit') retry(@Param('id') id:string){return this.s.retry(id);}
+}
+@Controller('storefront/inspiration')
+export class WebsiteInspirationPublicController{
+ constructor(private s:WebsiteInspirationService){}
+ @Get('settings') settings(){return this.s.appearance(true);}
+ @Get() list(@Query('offset') o?:string,@Query('market') m?:string){return this.s.publicList(offset(o),m==='INTERNATIONAL'?'INTERNATIONAL':'VN');}
+}

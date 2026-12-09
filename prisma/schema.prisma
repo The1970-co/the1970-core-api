@@ -4281,3 +4281,34 @@ model WebsiteNewsletterSubscriber {
 
   @@index([status, createdAt])
 }
+model InspirationPhoto {
+  id          String   @id
+  postId      String
+  imageUrl    String
+  permalink   String
+  caption     String
+  postedAt    DateTime
+  visible     Boolean  @default(false)
+  status      String   @default("PENDING")
+  candidates  Json     @default("[]")
+  approvedIds String[] @default([])
+  fingerprint String?
+  updatedAt   DateTime @updatedAt
+  @@index([visible, postedAt, id])
+  @@index([status])
+  @@index([postId])
+}
+model InspirationIndex {
+  id          String @id
+  listingId   String
+  imageUrl    String
+  fingerprint String
+  vector      Json?
+  @@index([listingId])
+}
+model InspirationSyncState {
+  id          String @id
+  cursor      String?
+  completed   Boolean @default(false)
+  lastSync    DateTime?
+}
