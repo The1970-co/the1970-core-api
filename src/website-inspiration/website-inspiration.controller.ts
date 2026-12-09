@@ -12,6 +12,8 @@ export class WebsiteInspirationAdminController{
  @Post('settings') @RequirePermissions('website.edit') saveSettings(@Body() b:any){return this.s.saveAppearance(b?.config,false);}
  @Post('settings/publish') @RequirePermissions('website.edit','website.publish') publishSettings(@Body() b:any){return this.s.saveAppearance(b?.config,true);}
  @Get('status') @RequirePermissions('website.view') status(){return this.s.status();}
+ @Get('coverage') @RequirePermissions('website.view') coverage(@Query('q') q?:string,@Query('offset') o?:string){return this.s.coverage(q||'',offset(o));}
+ @Post('index-product') @RequirePermissions('website.edit') indexProduct(@Body() b:any){return this.s.start('indexOne',String(b?.id||''));}
  @Get('products') @RequirePermissions('website.view') products(@Query('q') q?:string){return this.s.searchProducts(q||'');}
  @Get() @RequirePermissions('website.view') list(@Query('offset') o?:string){return this.s.adminList(offset(o));}
  @Post('sync') @RequirePermissions('website.edit') sync(@Body() b:any){return this.s.start(b?.history===true?'history':'sync');}
