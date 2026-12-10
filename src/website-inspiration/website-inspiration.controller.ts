@@ -15,7 +15,7 @@ export class WebsiteInspirationAdminController{
  @Get('coverage') @RequirePermissions('website.view') coverage(@Query('q') q?:string,@Query('offset') o?:string){return this.s.coverage(q||'',offset(o));}
  @Post('index-product') @RequirePermissions('website.edit') indexProduct(@Body() b:any){return this.s.start('indexOne',String(b?.id||''));}
  @Get('products') @RequirePermissions('website.view') products(@Query('q') q?:string){return this.s.searchProducts(q||'');}
- @Get() @RequirePermissions('website.view') list(@Query('offset') o?:string){return this.s.adminList(offset(o));}
+ @Get() @RequirePermissions('website.view') list(@Query('offset') o?:string,@Query('limit') l?:string,@Query('filter') f?:string){return this.s.adminList(offset(o),Number(l)||30,f||'ALL');}
  @Post('sync') @RequirePermissions('website.edit') sync(@Body() b:any){return this.s.start(b?.history===true?'history':'sync');}
  @Post('index') @RequirePermissions('website.edit') index(@Body() b:any){return this.s.start(b?.all===true?'indexAll':'index');}
  @Post('analyze') @RequirePermissions('website.edit') analyze(@Body() b:any){return this.s.start(b?.review===true?'reviewAll':b?.all===true?'analyzeAll':'analyze');}
@@ -29,7 +29,12 @@ export class WebsiteInspirationAdminController{
  @Post('range') @RequirePermissions('website.edit') range(@Body() b:any){return this.s.start('range',undefined,b);}
  @Get('internal-coverage') @RequirePermissions('website.view') internal(@Query('q') q?:string,@Query('offset') o?:string){return this.s.internalCoverage(q||'',offset(o));}
  @Post('internal-index') @RequirePermissions('website.edit') internalIndex(@Body() b:any){return this.s.start(b?.all===true?'internalAll':'internal');}
- @Post('detect') @RequirePermissions('website.edit') detect(@Body() b:any){return this.s.start('detect',undefined,{from:b?.from,to:b?.to,retry:b?.retry===true});}
+ @Post('detect') @RequirePermissions('website.edit') detect(@Body() b:any){return this.s.start(b?.all===true?'detectAll':'detect',undefined,{from:b?.from,to:b?.to,retry:b?.retry===true});}
+ @Get('library-count') @RequirePermissions('website.view') libraryCount(@Query('filter') f?:string){return this.s.libraryCount(f||'ALL');}
+ @Get('master-search') @RequirePermissions('website.view') masterSearch(@Query('q') q?:string){return this.s.masterSearch(q||'');}
+ @Get('master-info') @RequirePermissions('website.view') masterInfo(@Query('id') id?:string){return this.s.masterInfo(id||'');}
+ @Post('post-review') @RequirePermissions('website.view') postReview(@Body() b:any){return this.s.postReview(b);}
+ @Post('post-convert') @RequirePermissions('website.edit','website.publish','website.image.upload') postConvert(@Body() b:any){return this.s.start('postConvert',undefined,b);}
  @Post('discoveries') @RequirePermissions('website.view') discoveries(@Body() b:any){return this.s.discoveries(b);}
  @Post('draft') @RequirePermissions('website.edit') draft(@Body() b:any){return this.s.createDraft(b);}
  @Post('sample') @RequirePermissions('website.view') sample(@Body() b:any){return this.s.sample(b);}
