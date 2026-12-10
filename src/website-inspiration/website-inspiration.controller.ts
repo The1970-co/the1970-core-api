@@ -40,6 +40,7 @@ export class WebsiteInspirationAdminController{
  @Post('sample') @RequirePermissions('website.view') sample(@Body() b:any){return this.s.sample(b);}
  @Post('bulk-publish') @RequirePermissions('website.edit','website.publish') bulk(@Body() b:any){return this.s.start('bulkPublish',undefined,b);}
  @Post('bulk-hide') @RequirePermissions('website.edit','website.publish') hide(@Body() b:any){return this.s.start('bulkHide',undefined,b);}
+ @Post(':id/confirm-internal') @RequirePermissions('website.edit') confirmInternal(@Param('id') id:string,@Body() b:any){return this.s.confirmInternalPhoto(id,String(b?.productId||''));}
  @Patch(':id') @RequirePermissions('website.edit','website.publish') approve(@Param('id') id:string,@Body() b:any){return this.s.approve(id,b?.ids,b?.visible);}
  @Post(':id/retry') @RequirePermissions('website.edit') retry(@Param('id') id:string){return this.s.retry(id);}
 }
