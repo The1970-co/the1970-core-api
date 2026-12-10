@@ -48,6 +48,7 @@ export class WebsiteInspirationAdminController{
 @Controller('storefront/inspiration')
 export class WebsiteInspirationPublicController{
  constructor(private s:WebsiteInspirationService){}
+ @Get('posts') posts(@Query('offset') o?:string,@Query('market') m?:string){return this.s.publicPosts(offset(o),m==='INTERNATIONAL'?'INTERNATIONAL':'VN');}
  @Get('settings') settings(){return this.s.appearance(true);}
  @Get() list(@Query('offset') o?:string,@Query('market') m?:string){return this.s.publicList(offset(o),m==='INTERNATIONAL'?'INTERNATIONAL':'VN');}
 }
