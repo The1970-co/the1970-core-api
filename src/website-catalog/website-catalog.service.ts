@@ -204,11 +204,22 @@ export class WebsiteCatalogService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
+  // Presentation preference is per internal product, not per SKU/listing.
+  private async colorDisplayModes(ids: string[]) {
+    const prefix = "website.color-display:";
+    const keys = [...new Set(ids)].map(id => prefix + id);
+    const modes = new Map<string, "GROUPED" | "SEPARATE">();
+    if (!keys.length) return modes;
+    const settings = await this.prisma.systemSetting.findMany({where:{key:{in:keys}},select:{key:true,value:true}});
+    for (const row of settings) modes.set(row.key.slice(prefix.length),row.value === "SEPARATE" ? "SEPARATE" : "GROUPED");
+    return modes;
+  }
+
   async list(params: { q?: string; status?: string }) {
     await this.publishDue();
     const q = this.text(params.q);
     const status = this.text(params.status).toUpperCase();
-    return this.prisma.websiteProduct.findMany({
+    const rows = await this.prisma.websiteProduct.findMany({
       where: {
         ...(status && ["DRAFT", "PUBLISHED", "ARCHIVED", "SCHEDULED"].includes(status)
           ? { status: status as WebsitePublishStatus }
@@ -228,6 +239,8 @@ export class WebsiteCatalogService implements OnModuleInit, OnModuleDestroy {
       orderBy: [{ sortOrder: "asc" }, { updatedAt: "desc" }],
       include: this.include(),
     });
+    const modes = await this.colorDisplayModes(rows.map(row=>row.productId));
+    return rows.map(row=>({...row,colorDisplayMode:modes.get(row.productId) ?? "GROUPED"}));
   }
 
   async get(id: string) {
@@ -298,6 +311,14 @@ export class WebsiteCatalogService implements OnModuleInit, OnModuleDestroy {
     const current = await this.prisma.websiteProduct.findUnique({ where: { id } });
     if (!current) throw new NotFoundException("Không tìm thấy sản phẩm website.");
 
+    // A dedicated PATCH changes presentation only; never rewrites stock, media, or publication.
+    if (body?.colorDisplayMode !== undefined) {
+      if (Object.keys(body).length !== 1 || !["GROUPED","SEPARATE"].includes(body.colorDisplayMode)) throw new BadRequestException("Chế độ màu không hợp lệ.");
+      const key = "website.color-display:" + current.productId;
+      const value = String(body.colorDisplayMode);
+      await this.prisma.systemSetting.upsert({where:{key},create:{key,value},update:{value}});
+      return this.get(id);
+    }
     const nextStatus = this.status(body?.status ?? current.status);
     const scheduledAt=this.scheduleDate(nextStatus,body?.scheduledAt === undefined ? current.scheduledAt : body.scheduledAt);
     const images = this.normalizeImages(body?.images);
@@ -432,6 +453,7 @@ export class WebsiteCatalogService implements OnModuleInit, OnModuleDestroy {
       },
     });
 
+    const modes = await this.colorDisplayModes(rows.map(row=>row.productId));
     return rows.map((row) => {
       const variants = row.product.variants.filter(v => !row.colorKey || this.colorKey(v.color) === row.colorKey);
       const displayColor = this.text(variants[0]?.color);
@@ -439,6 +461,7 @@ export class WebsiteCatalogService implements OnModuleInit, OnModuleDestroy {
         id: row.id,
         productId: row.productId,
         colorKey: row.colorKey,
+        colorDisplayMode: modes.get(row.productId) ?? "GROUPED",
         slug: row.slug,
         name: market === "INTERNATIONAL" ? row.titleEn || row.titleVi : row.titleVi,
         titleVi: row.titleVi,
