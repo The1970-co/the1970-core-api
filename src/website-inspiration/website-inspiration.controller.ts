@@ -22,6 +22,19 @@ export class WebsiteInspirationAdminController{
  @Post('run-all') @RequirePermissions('website.edit') runAll(){return this.s.start('all');}
  @Post('errors') @RequirePermissions('website.edit') errors(){return this.s.start('errors');}
  @Post('stop') @RequirePermissions('website.edit') stop(){return this.s.stop();}
+
+ @Get('timeline') @RequirePermissions('website.view') timeline(){return this.s.timeline();}
+ @Get('automation') @RequirePermissions('website.view') automation(){return this.s.automation();}
+ @Post('automation') @RequirePermissions('website.edit','website.publish') automationSave(@Body() b:any){return this.s.saveAutomation(b);}
+ @Post('range') @RequirePermissions('website.edit') range(@Body() b:any){return this.s.start('range',undefined,b);}
+ @Get('internal-coverage') @RequirePermissions('website.view') internal(@Query('q') q?:string,@Query('offset') o?:string){return this.s.internalCoverage(q||'',offset(o));}
+ @Post('internal-index') @RequirePermissions('website.edit') internalIndex(@Body() b:any){return this.s.start(b?.all===true?'internalAll':'internal');}
+ @Post('detect') @RequirePermissions('website.edit') detect(@Body() b:any){return this.s.start('detect',undefined,{from:b?.from,to:b?.to,retry:b?.retry===true});}
+ @Post('discoveries') @RequirePermissions('website.view') discoveries(@Body() b:any){return this.s.discoveries(b);}
+ @Post('draft') @RequirePermissions('website.edit') draft(@Body() b:any){return this.s.createDraft(b);}
+ @Post('sample') @RequirePermissions('website.view') sample(@Body() b:any){return this.s.sample(b);}
+ @Post('bulk-publish') @RequirePermissions('website.edit','website.publish') bulk(@Body() b:any){return this.s.start('bulkPublish',undefined,b);}
+ @Post('bulk-hide') @RequirePermissions('website.edit','website.publish') hide(@Body() b:any){return this.s.start('bulkHide',undefined,b);}
  @Patch(':id') @RequirePermissions('website.edit','website.publish') approve(@Param('id') id:string,@Body() b:any){return this.s.approve(id,b?.ids,b?.visible);}
  @Post(':id/retry') @RequirePermissions('website.edit') retry(@Param('id') id:string){return this.s.retry(id);}
 }
