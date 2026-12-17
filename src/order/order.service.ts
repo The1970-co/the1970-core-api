@@ -1905,6 +1905,19 @@ export class OrderService implements OnModuleInit {
       : this.resolveBranchIdFromUser(user);
     this.assertOrderActionPermission(user, "orders.create", requestedBranchId);
 
+    // Accept the original single service payload during rollout.
+    const services: Array<{amount:number; note:string; index:number; sourceId:string}> =
+      body.posService == null ? [] : Array.isArray(body.posService) ? body.posService : [body.posService];
+    if (services.length) {
+      if (body.salesChannel !== "POS" || mode !== "approve" || posPayosCode !== undefined ||
+          services.some(extra => !extra || !Number.isSafeInteger(extra.amount) || extra.amount <= 0 || extra.amount > 999999999999 ||
+          typeof extra.note !== "string" || !extra.note.trim() || extra.note.length > 200 ||
+          !Number.isInteger(extra.index) || typeof extra.sourceId !== "string")) {
+        throw new BadRequestException("Khoản dịch vụ POS không hợp lệ.");
+      }
+      await this.ensureOrderCashVoucherTable(this.prisma);
+    }
+
     const createdOrder = await this.prisma.$transaction(
       async (tx) => {
         const customerPhone = this.normalizePhone(body.customerPhone);
@@ -2234,6 +2247,31 @@ export class OrderService implements OnModuleInit {
           }
         }
 
+        // Split the actual tender before applying the existing order payment cap.
+        const serviceMemos: string[] = [];
+        if (services.length) {
+          const sum = cleanedPayments.reduce((n: number, p: any) => n + p.amount, 0);
+          const serviceTotal = services.reduce((n, item) => n + item.amount, 0);
+          if (!branchId || !Number.isSafeInteger(sum) || finalAmountNumber <= 0 ||
+              sum !== finalAmountNumber + serviceTotal ||
+              cleanedPayments.some((p: any) => {
+                const source = paymentSourceMap.get(String(p.paymentSourceId));
+                return !Number.isSafeInteger(p.amount) || !source?.isActive ||
+                  (source.branchId && source.branchId !== branchId) || String(source.type).toUpperCase() === "COD";
+              })) {
+            throw new BadRequestException("Kiểm tra số tiền, chi nhánh và nguồn nhận dịch vụ.");
+          }
+          for (const item of services) {
+            const row = cleanedPayments[item.index];
+            if (!row || row.paymentSourceId !== item.sourceId || row.amount < item.amount) {
+              throw new BadRequestException("Tổng dịch vụ vượt số tiền của nguồn đã chọn hoặc nguồn đã thay đổi.");
+            }
+            row.amount -= item.amount;
+            serviceMemos.push(`Dịch vụ POS +${item.amount.toLocaleString("vi-VN")}đ · ${item.note.trim()}`);
+          }
+        }
+        const serviceMemo = serviceMemos.join(" | ");
+
         // Backend là nguồn sự thật cuối cùng cho số tiền phải thu.
         // Frontend có thể đang giữ promotion cũ/chưa kịp tải promotion mới, nên
         // tuyệt đối không lưu Payment/CashVoucher vượt quá finalAmount của đơn.
@@ -2336,7 +2374,7 @@ export class OrderService implements OnModuleInit {
             paymentStatus: initialPaymentStatus,
             fulfillmentStatus: initialFulfillmentStatus,
             status: initialOrderStatus,
-            note: body.note || null,
+            note: serviceMemo ? [body.note, serviceMemo].filter(Boolean).join(" | ") : body.note || null,
             source: body.source || null,
             omniConversationId: body.omniConversationId || null,
             quickOrderRequestId: body.quickOrderRequestId || null,
@@ -2424,6 +2462,29 @@ export class OrderService implements OnModuleInit {
 
           // POS cash voucher sync runs after the order transaction commits.
           // Keep CashVoucher out of the main order transaction to avoid PostgreSQL 25P02 rollback.
+        }
+
+        // A separate confirmed receipt is counted alongside Payment in Finance Daily.
+        // Keep this in the order transaction, including when two receipts have equal amounts.
+        for (const [i, extra] of services.entries()) {
+          const voucherCode = await this.generateOrderCashVoucherCode(tx, "RECEIPT");
+          await tx.$executeRawUnsafe(
+            `INSERT INTO "CashVoucher" (
+              "id","code","voucherCode","direction","voucherType","type","status",
+              "branchId","paymentSourceId","amount","category","title","refType","orderRefId","note",
+              "partnerName","partnerPhone","customerName","customerPhone",
+              "createdById","createdByName","staffId","staffName","confirmedById","confirmedByName",
+              "confirmedAt","createdAt","updatedAt"
+            ) VALUES (
+              $1,$2,$2,'IN','Dịch vụ POS','RECEIPT','CONFIRMED',
+              $3,$4,$5,'Dịch vụ POS',$6,'POS_SERVICE',$7,$8,
+              $9,$10,$9,$10,$11,$12,$11,$12,$11,$12,$13,$13,NOW()
+            )`,
+            `cv_service_${order.id}_${i+1}`, voucherCode, branchId, extra.sourceId, extra.amount,
+            `Dịch vụ POS #${i+1} · ${order.orderCode}`, order.id, `${order.orderCode} | ${serviceMemos[i]}`,
+            customerName || "Khách POS", customerPhone || null, user?.id || null,
+            user?.name || user?.code || null, order.createdAt,
+          );
         }
 
         if(posPayosRecord) await this.posPayos().consume(tx,posPayosRecord,order);
