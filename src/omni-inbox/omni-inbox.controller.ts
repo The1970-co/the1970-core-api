@@ -71,8 +71,9 @@ export class OmniInboxController {
     @Query("tag") tag?: string,
     @Query("unread") unread?: string,
     @Query("readUnanswered") readUnanswered?: string,
+    @Query("workspace") workspace?: string,
   ) {
-    return this.service.listConversations({ ...query, tag, unread, readUnanswered });
+    return this.service.listConversations({ ...query, tag, unread, readUnanswered, workspace });
   }
 
   @UseGuards(JwtGuard, PermissionGuard)

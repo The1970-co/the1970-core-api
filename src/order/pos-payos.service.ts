@@ -171,6 +171,7 @@ export class PosPayosService {
     const target=(await this.channels()).find(c=>c.bin===input.bankBin&&c.number===input.accountNumber);
     if(!target||target.bin!==input.bankBin||target.number!==input.accountNumber)throw new BadRequestException("Tài khoản QR này chưa liên kết kênh payOS POS. Kiểm tra cấu hình tài khoản nhận tiền.");
     const code=randomInt(1000000000000,9000000000000);
+    console.info("[POS_PAYOS_CHANNEL]", JSON.stringify({code,branchId:input.branchId,bankBin:input.bankBin,accountLast4:input.accountNumber.slice(-4),channelType:target.id===LEGACY_CHANNEL?"railway":"database",channelId:target.id===LEGACY_CHANNEL?"legacy":target.id.slice(0,12)}));
     const r:PosPayosRecord={...input,channelId:target.id,code,...(input.receipt?{receipt:{...input.receipt,orderCode:`ORD-POS-${code}`}}:{}),expiresAt:Math.floor(Date.now()/1000)+30*60,amountPaid:0};
     const record=await this.prisma.$transaction(async tx=>{const existing=await this.lockActive(tx,r.staffId);if(existing){const previous=await this.get(existing,tx);if(previous)throw new BadRequestException("Đang có phiên payOS chưa kết thúc. Mở lại phiên hiện tại.");}await tx.systemSetting.create({data:{key:PREFIX+code,value:r as any}});await tx.systemSetting.update({where:{key:this.key(r.staffId)},data:{value:{code}}});return r;});
     await this.createLink(record.code);return this.view((await this.get(code))!);
@@ -198,6 +199,7 @@ export class PosPayosService {
         !!r.channelId&&r.channelId!==LEGACY_CHANNEL&&r.channelId===channelId(r.bankBin,r.accountNumber)&&
         /^[A-Za-z0-9-]{4,64}$/.test(qrAccountNumber);
       const bankVerified=bankMatches&&(exact||virtualAccount)&&!!qrAccountName&&qrAccountName.length<=256;
+      console.info("[POS_PAYOS_BANK_CHECK]", JSON.stringify({code,branchId:r.branchId,channelType:!r.channelId||r.channelId===LEGACY_CHANNEL?"railway":"database",expectedBin:r.bankBin,returnedBin:String(data.bin||"").replace(/[^0-9]/g,"").slice(0,12),expectedAccountLast4:r.accountNumber.slice(-4),returnedAccountLast4:qrAccountNumber.slice(-4).replace(/[^A-Za-z0-9]/g,"*"),expectedAccountLength:r.accountNumber.length,returnedAccountLength:qrAccountNumber.length,bankMatches,exact,virtualAccount,accountNamePresent:!!qrAccountName,accountNameLength:qrAccountName.length,bankVerified}));
       await this.patch(code,l=>{if(l.linkId&&l.linkId!==linkId)throw new ServiceUnavailableException("Mã link không khớp.");return {...l,linkId,bankVerified,description:String(data.description||fields.description),checkoutUrl:url.toString(),...(bankVerified?{qrAccountNumber,qrAccountName,virtualAccount}:{review:"Tài khoản nhận tiền payOS không khớp tài khoản QR POS. Không chuyển tiền."})};});
       if(bankVerified&&typeof data.qrCode==="string"&&data.qrCode.length>0&&data.qrCode.length<=4096){const qrUrl=await qr.toDataURL(data.qrCode,{width:360,margin:3,errorCorrectionLevel:"M"});await this.patch(code,l=>({...l,qrUrl}));}
     }catch{try{await this.sync(code);}catch{/* Keep the same code for retry. Never generate another QR. */}}

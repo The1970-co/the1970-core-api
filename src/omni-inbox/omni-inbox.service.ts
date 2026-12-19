@@ -2266,7 +2266,7 @@ export class OmniInboxService implements OnModuleInit, OnModuleDestroy {
     return items;
   }
 
-  async listConversations(query: ListConversationsDto & { tag?: string; unread?: string | boolean; readUnanswered?: string | boolean }, staff?: any) {
+  async listConversations(query: ListConversationsDto & { tag?: string; unread?: string | boolean; readUnanswered?: string | boolean; workspace?: string }, staff?: any) {
     const page = Number(query.page || 1);
     const limit = Math.min(Math.max(Number(query.limit || 30), 10), 100);
     const skip = (page - 1) * limit;
@@ -2311,6 +2311,25 @@ export class OmniInboxService implements OnModuleInit, OnModuleDestroy {
     const unreadRaw = safeText(query.unread).toLowerCase();
     if (["1", "true", "yes"].includes(unreadRaw)) {
       where.unreadCount = { gt: 0 };
+    }
+
+    // Scope before pagination, including legacy comment markers.
+    const workspace = safeText(query.workspace);
+    if (["comments", "inbox", "facebook"].includes(workspace)) {
+      const comment = { OR: [
+        { providerThreadId: { startsWith: "FACEBOOK_COMMENT:" } },
+        { lastMessageText: { startsWith: "[Bình luận]" } },
+        ...["bình luận", "facebook_comment", "comment"].map(tag => ({
+          tags: { some: { tag: { equals: tag, mode: "insensitive" } } },
+        })),
+      ] };
+      where.AND = [...(where.AND || []), workspace === "comments" ? comment : {
+        AND: [
+          { NOT: comment.OR[0] },
+          { OR: [{ lastMessageText: null }, { NOT: comment.OR[1] }] },
+          ...comment.OR.slice(2).map(condition => ({ NOT: condition })),
+        ],
+      }];
     }
 
     // Read but not answered: user read state and reply state are independent.
@@ -2486,31 +2505,43 @@ export class OmniInboxService implements OnModuleInit, OnModuleDestroy {
       tags: true,
       _count: { select: { messages: true, notes: true } },
     } as const;
-    const [withMessages, withoutMessages, total] = await this.prisma.$transaction([
-      this.prisma.omniConversation.findMany({
-        where: { AND: [where, { lastMessageAt: { not: null } }] },
-        orderBy: [{ lastMessageAt: "desc" }, { createdAt: "desc" }],
-        take: fetchCount,
-        include,
-      }),
-      this.prisma.omniConversation.findMany({
-        where: { AND: [where, { lastMessageAt: null }] },
-        orderBy: [{ createdAt: "desc" }, { id: "asc" }],
-        take: fetchCount,
-        include,
-      }),
-      this.prisma.omniConversation.count({ where }),
-    ]);
+    // Sequential lightweight reads avoid competing parallel plans on small DBs.
+    const withMessages = await this.prisma.omniConversation.findMany({
+      where: { AND: [where, { lastMessageAt: { not: null } }] },
+      orderBy: [{ lastMessageAt: "desc" }, { id: "asc" }],
+      take: fetchCount,
+      select: { id: true, lastMessageAt: true, createdAt: true },
+    });
+    const withoutMessages = await this.prisma.omniConversation.findMany({
+      where: { AND: [where, { lastMessageAt: null }] },
+      orderBy: [{ createdAt: "desc" }, { id: "asc" }],
+      take: fetchCount,
+      select: { id: true, lastMessageAt: true, createdAt: true },
+    });
+    const total = await this.prisma.omniConversation.count({ where });
     const activityMs = (row: any) => {
       const stamp = row.lastMessageAt || row.createdAt;
       const timestamp = stamp ? new Date(stamp).getTime() : 0;
       return Number.isFinite(timestamp) ? timestamp : 0;
     };
-    const items = [...withMessages, ...withoutMessages]
+    const pageRows = [...withMessages, ...withoutMessages]
       .sort((a: any, b: any) =>
         activityMs(b) - activityMs(a) || String(a.id).localeCompare(String(b.id)),
       )
       .slice(skip, skip + limit);
+
+    const pageIds = pageRows.map((row) => row.id);
+    const detailedRows = pageIds.length
+      ? await this.prisma.omniConversation.findMany({
+          where: { AND: [where, { id: { in: pageIds } }] },
+          include,
+        })
+      : [];
+    const detailsById = new Map(detailedRows.map((row) => [row.id, row]));
+    const items = pageIds.flatMap((id) => {
+      const row = detailsById.get(id);
+      return row ? [row] : [];
+    });
 
     // "Waiting" is independent from "Unread": the last persisted message
     // must be IN, even when a staff member has already marked it read.
