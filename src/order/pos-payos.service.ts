@@ -189,13 +189,15 @@ export class PosPayosService {
       // request() has verified the HMAC of the full response using the pinned channel.
       // addChannel() only activates a DB channel after confirm-webhook returns the exact
       // configured settlement account. This also holds for DB channels enrolled by the previous version.
-      // BIDV VietQR Pro returns a per-payment virtual account, not that settlement account.
-      // Never relax the exact-match rule for the legacy environment channel or an unverified bank.
+      // BIDV and MB VietQR Pro may return a per-payment virtual account instead of the
+      // settlement account. Only allow this for an enrolled, pinned DB channel after HMAC verification.
+      // Legacy Railway channels and other banks still require an exact account-number match.
       const qrAccountNumber=String(data.accountNumber||"").trim();
       const qrAccountName=String(data.accountName||"").trim();
       const bankMatches=String(data.bin)===r.bankBin;
       const exact=qrAccountNumber.replace(/\s/g,"")===r.accountNumber;
-      const virtualAccount=bankMatches&&!exact&&r.bankBin==="970418"&&
+      const virtualAccountBank=r.bankBin==="970418"||r.bankBin==="970422";
+      const virtualAccount=bankMatches&&!exact&&virtualAccountBank&&
         !!r.channelId&&r.channelId!==LEGACY_CHANNEL&&r.channelId===channelId(r.bankBin,r.accountNumber)&&
         /^[A-Za-z0-9-]{4,64}$/.test(qrAccountNumber);
       const bankVerified=bankMatches&&(exact||virtualAccount)&&!!qrAccountName&&qrAccountName.length<=256;
