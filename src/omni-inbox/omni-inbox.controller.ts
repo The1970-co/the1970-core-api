@@ -61,6 +61,20 @@ export class OmniInboxController {
   }
 
   @UseGuards(JwtGuard, PermissionGuard)
+  @Get("meta/posts")
+  @RequireAnyPermissions("omni_inbox.view", PERMISSIONS.MENU_OMNI_MESSAGES)
+  listFacebookPosts(@Query("after") after?: string, @Query("since") since?: string, @Query("until") until?: string) {
+    return this.service.listFacebookPosts(after, since, until);
+  }
+
+  @UseGuards(JwtGuard, PermissionGuard)
+  @Get("meta/posts/:id/comments")
+  @RequireAnyPermissions("omni_inbox.view", PERMISSIONS.MENU_OMNI_MESSAGES)
+  listFacebookPostComments(@Param("id") id: string, @Query("after") after: string, @Request() req: any) {
+    return this.service.listFacebookPostComments(id, after, req.user);
+  }
+
+  @UseGuards(JwtGuard, PermissionGuard)
   @Get("conversations")
   @RequireAnyPermissions(
     "omni_inbox.view",

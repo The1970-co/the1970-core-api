@@ -229,6 +229,28 @@ export class OmniInboxService implements OnModuleInit, OnModuleDestroy {
     return json as T;
   }
 
+  async listFacebookPosts(after?: string, since?: string, until?: string) {
+    if (!this.configuredPageId) throw new BadRequestException("Facebook Page is not configured.");
+    const params: Record<string, string> = { fields: "id,message,created_time,permalink_url,full_picture", limit: "20" };
+    if (after) params.after = after;
+    if (since && /^\d{4}-\d{2}-\d{2}$/.test(since)) params.since = String(Math.floor(new Date(since + "T00:00:00+07:00").getTime()/1000));
+    if (until && /^\d{4}-\d{2}-\d{2}$/.test(until)) params.until = String(Math.floor(new Date(until + "T23:59:59+07:00").getTime()/1000));
+    const result = await this.metaFetch(`${this.configuredPageId}/posts`, params);
+    return { items: result.data || [], next: result.paging?.next ? result.paging?.cursors?.after || null : null };
+  }
+
+  async listFacebookPostComments(postId: string, after?: string, staff?: any) {
+    if (!/^\d+_\d+$/.test(postId) || !postId.startsWith(`${this.configuredPageId}_`)) throw new BadRequestException("Invalid Page post.");
+    const access = await this.getAssignmentAccessRule(staff);
+    if (!access.unrestricted) throw new BadRequestException("Post-wide comments require unrestricted inbox access.");
+    const result = await this.metaFetch(`${postId}/comments`, { fields: "id,message,created_time,from{id,name},comment_count", limit: "20", ...(after ? { after } : {}) });
+    const items = await Promise.all((result.data || []).map(async (item: any) => {
+      const row = await this.prisma.omniConversation.findFirst({ where: { providerThreadId: `FACEBOOK_COMMENT:${this.configuredPageId}:${postId}:${item.id}` }, select: { id: true } });
+      return { ...item, conversationId: row?.id || null };
+    }));
+    return { items, next: result.paging?.next ? result.paging?.cursors?.after || null : null };
+  }
+
   private isGenericMetaPageSenderName(value?: string | null) {
     const name = safeText(value).toLocaleLowerCase("vi-VN");
     if (!name) return true;
