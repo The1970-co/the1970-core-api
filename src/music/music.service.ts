@@ -4,7 +4,8 @@ import { PrismaService } from '../prisma/prisma.service';
 import { MusicStorage } from './music.storage';
 import { actualStatus, LEASE_MS, MusicRule, nextIndex, selectRule, validTime } from './music.logic';
 
-const MAX_BYTES=80*1024*1024;
+const MAX_BYTES=1024*1024*1024;
+const MAX_DURATION=24*60*60;
 const MIME:Record<string,string>= {mp3:'audio/mpeg',m4a:'audio/mp4',mp4:'video/mp4',webm:'audio/webm',ogg:'audio/ogg',opus:'audio/ogg',wav:'audio/wav',flac:'audio/flac',aac:'audio/aac'};
 const clean=(v:unknown,max=200)=>typeof v==='string'?v.trim().slice(0,max):'';
 const digest=(v:string)=>createHash('sha256').update(v).digest('hex');
@@ -60,8 +61,10 @@ export class MusicService {
     if(!this.storage.configured())throw new ServiceUnavailableException('Chưa cấu hình R2.');
     const title=clean(b?.title),artist=clean(b?.artist),genre=clean(b?.genre,80),license=clean(b?.license,500);
     const ext=clean(b?.extension,10).toLowerCase(),contentType=Object.hasOwn(MIME,ext)?MIME[ext]:undefined;
+    if(typeof b?.sizeBytes==="number"&&b.sizeBytes>MAX_BYTES)throw new BadRequestException("File vượt 1 GB.");
+    if(typeof b?.duration==="number"&&b.duration>MAX_DURATION)throw new BadRequestException("File nhạc dài quá 24 giờ.");
     const sizeBytes=integer(b?.sizeBytes,1,MAX_BYTES);
-    const duration=finite(b?.duration??0,0,7200);
+    const duration=finite(b?.duration??0,0,MAX_DURATION);
     const sha256=clean(b?.sha256,64).toLowerCase();
     const source=b?.source==='COLLECTION'?'COLLECTION':'OWN';
     if(!title||!contentType||! /^[a-f0-9]{64}$/.test(sha256))throw new BadRequestException('Thiếu tên, định dạng hoặc SHA-256.');
@@ -112,7 +115,7 @@ export class MusicService {
   async preview(u:any,id:string){
     this.requireAdmin(u);const t=await this.db.musicTrack.findUnique({where:{id}});
     if(!t||t.status!=='READY')throw new NotFoundException('Bài hát chưa sẵn sàng.');
-    return {url:await this.storage.play(t.objectKey)};
+    return {url:await this.storage.play(t.objectKey,t.duration)};
   }
   async playlists(u:any){
     this.requireAdmin(u);
@@ -239,11 +242,11 @@ export class MusicService {
     if(cur.effectivePlaylistId!==playlistId||cur.cursor!==cursor||cur.desiredPlaying!==desiredPlaying)throw new ConflictException('Đang cập nhật playlist.');
     const status=['PLAYING','PAUSED','BUFFERING','BLOCKED','ERROR','STOPPED'].includes(b?.status)?b.status:'STOPPED';
     if(b?.revision===cur.revision && ((!desiredPlaying && status!=="PLAYING")||(!track&&!b?.loadedTrackId)||track?.id===b?.loadedTrackId)){
-      await this.db.musicStore.updateMany({where:{branchId:id,revision:cur.revision,leaseId,deviceHash:hash},data:{actualRevision:cur.revision,actualStatus:status,actualTrackId:track?.id===b?.loadedTrackId?track?.id||null:null,actualPosition:typeof b.position==='number'&&Number.isFinite(b.position)?Math.min(7200,Math.max(0,b.position)):0,lastError:clean(b?.error,400)||null}});
+      await this.db.musicStore.updateMany({where:{branchId:id,revision:cur.revision,leaseId,deviceHash:hash},data:{actualRevision:cur.revision,actualStatus:status,actualTrackId:track?.id===b?.loadedTrackId?track?.id||null:null,actualPosition:typeof b.position==='number'&&Number.isFinite(b.position)?Math.min(MAX_DURATION,Math.max(0,b.position)):0,lastError:clean(b?.error,400)||null}});
     }
     const shouldLoad=track&&desiredPlaying&&(b?.loadedTrackId!==track.id||b?.refreshUrl===true);
     return {revision:cur.revision,playing:desiredPlaying,volume:cur.volume,playlistId,track:track?{id:track.id,title:track.title,artist:track.artist,duration:track.duration}:null,
-      url:shouldLoad?await this.storage.play(track.objectKey):null,leaseMs:LEASE_MS};
+      url:shouldLoad?await this.storage.play(track.objectKey,track.duration):null,leaseMs:LEASE_MS};
   }
   async local(u:any,id:string,b:any){
     const {s,leaseId,hash}=await this.verifyDevice(u,id,b);

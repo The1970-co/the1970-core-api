@@ -21,10 +21,11 @@ export class MusicStorage {
     });
   }
   upload(key:string, type:string, size:number) {
-    return getSignedUrl(this.s3(),new PutObjectCommand({Bucket:this.bucket(),Key:key,ContentType:type,ContentLength:size}),{expiresIn:900,signableHeaders:new Set(["content-type","content-length"])});
+    return getSignedUrl(this.s3(),new PutObjectCommand({Bucket:this.bucket(),Key:key,ContentType:type,ContentLength:size}),{expiresIn:size>80*1024*1024?7200:900,signableHeaders:new Set(["content-type","content-length"])});
   }
-  play(key:string) {
-    return getSignedUrl(this.s3(),new GetObjectCommand({Bucket:this.bucket(),Key:key}),{expiresIn:7200});
+  play(key:string,duration=0) {
+    const expiresIn=Math.min(26*3600,Math.max(7200,Math.ceil(Number.isFinite(duration)?duration:0)+7200));
+    return getSignedUrl(this.s3(),new GetObjectCommand({Bucket:this.bucket(),Key:key}),{expiresIn});
   }
   head(key:string) {return this.s3().send(new HeadObjectCommand({Bucket:this.bucket(),Key:key}));}
   promote(from:string,to:string,etag?:string) {
