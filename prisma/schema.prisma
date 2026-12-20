@@ -606,6 +606,7 @@ model StaffBranchPermission {
 }
 
 model Branch {
+  musicStore MusicStore?
   id                 String              @id
   name               String
   address            String?
@@ -4345,4 +4346,78 @@ model PosPayosBranchDefault {
   accountNumber String
   revision      Int      @default(1)
   allowed       String[]
+}
+
+// THE 1970 Music — additive module; independent of sales and inventory.
+model MusicTrack {
+  id          String   @id @default(cuid())
+  title       String
+  artist      String   @default("")
+  genre       String   @default("")
+  source      String   @default("OWN")
+  license     String
+  sourceUrl   String?
+  objectKey   String   @unique
+  contentType String
+  sizeBytes   Int
+  duration    Float    @default(0)
+  sha256      String?  @unique
+  status      String   @default("PENDING")
+  favorite    Boolean  @default(false)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  items       MusicPlaylistItem[]
+
+  @@index([status, source])
+}
+
+model MusicPlaylist {
+  id          String   @id @default(cuid())
+  name        String   @unique
+  description String   @default("")
+  shuffle     Boolean  @default(false)
+  items       MusicPlaylistItem[]
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+}
+
+model MusicPlaylistItem {
+  id         String @id @default(cuid())
+  playlistId String
+  trackId    String
+  position   Int
+  playlist   MusicPlaylist @relation(fields: [playlistId], references: [id], onDelete: Cascade)
+  track      MusicTrack    @relation(fields: [trackId], references: [id], onDelete: Restrict)
+
+  @@unique([playlistId, trackId])
+  @@index([playlistId, position])
+}
+
+model MusicStore {
+  branchId            String   @id
+  branch              Branch   @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  enabled             Boolean  @default(false)
+  deviceHash          String?
+  deviceName          String?
+  leaseId             String?
+  leaseUntil          DateTime?
+  heartbeatAt         DateTime?
+  mode                String   @default("MANUAL")
+  manualPlaylistId    String?
+  manualPlaying       Boolean  @default(true)
+  schedule            Json     @default("[]")
+  effectivePlaylistId String?
+  desiredPlaying      Boolean  @default(false)
+  pauseUntil          DateTime?
+  volume              Int      @default(55)
+  cursor              Int      @default(0)
+  revision            Int      @default(0)
+  actualRevision      Int      @default(-1)
+  actualStatus        String   @default("OFFLINE")
+  actualTrackId       String?
+  actualPosition      Float    @default(0)
+  lastError           String?
+  updatedAt           DateTime @updatedAt
+
+  @@index([enabled])
 }

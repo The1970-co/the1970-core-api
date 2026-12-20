@@ -1,0 +1,261 @@
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
+import { randomBytes, createHash } from 'node:crypto';
+import { PrismaService } from '../prisma/prisma.service';
+import { MusicStorage } from './music.storage';
+import { actualStatus, LEASE_MS, MusicRule, nextIndex, selectRule, validTime } from './music.logic';
+
+const MAX_BYTES=80*1024*1024;
+const MIME:Record<string,string>= {mp3:'audio/mpeg',m4a:'audio/mp4',mp4:'video/mp4',webm:'audio/webm',ogg:'audio/ogg',opus:'audio/ogg',wav:'audio/wav',flac:'audio/flac',aac:'audio/aac'};
+const clean=(v:unknown,max=200)=>typeof v==='string'?v.trim().slice(0,max):'';
+const digest=(v:string)=>createHash('sha256').update(v).digest('hex');
+const integer=(v:unknown,min:number,max:number)=>{if(typeof v!=='number'||!Number.isInteger(v)||v<min||v>max)throw new BadRequestException('Giá trị không hợp lệ.');return v;};
+const finite=(v:unknown,min:number,max:number)=>{if(typeof v!=='number'||!Number.isFinite(v)||v<min||v>max)throw new BadRequestException('Giá trị không hợp lệ.');return v;};
+const admin=(u:any)=>[u?.role,...(Array.isArray(u?.roles)?u.roles:[])].some(r=>['owner','admin'].includes(String(r).toLowerCase()));
+const fields={id:true,title:true,artist:true,genre:true,source:true,license:true,sourceUrl:true,contentType:true,sizeBytes:true,duration:true,status:true,favorite:true,sha256:true,createdAt:true} as const;
+
+@Injectable()
+export class MusicService {
+  constructor(private db:PrismaService,private storage:MusicStorage){}
+  private requireAdmin(u:any){if(!admin(u))throw new ForbiddenException('Chỉ Admin/Owner quản lý âm nhạc.');}
+  private authorizeBranch(u:any,id:string,active=false){
+    if(admin(u))return;
+    if(!Array.isArray(u?.branchIds)||!u.branchIds.includes(id)||(active&&u.activeBranchId!==id))throw new ForbiddenException('Không có quyền tại chi nhánh này.');
+  }
+  private async branch(id:string){
+    const b=await this.db.branch.findUnique({where:{id},select:{id:true,name:true,isActive:true}});
+    if(!b?.isActive)throw new NotFoundException('Chi nhánh không hoạt động.');
+    return b;
+  }
+  private async store(id:string) {
+    await this.branch(id);
+    return this.db.musicStore.upsert({where:{branchId:id},create:{branchId:id},update:{}});
+  }
+  async status(u:any,all=false){
+    const isAdmin=admin(u);
+    const branches=await this.db.branch.findMany({where:{isActive:true,...(!isAdmin?{id:{in:Array.isArray(u?.branchIds)?u.branchIds:[]}}:{})},select:{id:true,name:true,musicStore:true},orderBy:{name:'asc'}});
+    const pids=new Set<string>(),tids=new Set<string>();
+    for(const b of branches){const s=b.musicStore; if(s?.effectivePlaylistId)pids.add(s.effectivePlaylistId); if(s?.manualPlaylistId)pids.add(s.manualPlaylistId); if(s?.actualTrackId)tids.add(s.actualTrackId);}
+    const [pls,ts]=await Promise.all([this.db.musicPlaylist.findMany({where:{id:{in:[...pids]}},select:{id:true,name:true}}),this.db.musicTrack.findMany({where:{id:{in:[...tids]}},select:{id:true,title:true,artist:true,duration:true}})]);
+    const pm=new Map(pls.map(p=>[p.id,p.name])),tm=new Map(ts.map(t=>[t.id,t]));
+    return branches.filter(b=>(isAdmin&&all)||b.musicStore?.enabled).map(b=>{
+      const s=b.musicStore;
+      const status=s?actualStatus(s):'DISABLED';
+      const actualTrack=s?.actualTrackId?tm.get(s.actualTrackId)||null:null;
+      return {branchId:b.id,branchName:b.name,enabled:!!s?.enabled,paired:!!s?.deviceHash,deviceName:s?.deviceName||null,
+        status,playlistId:s?.effectivePlaylistId||s?.manualPlaylistId||null,playlistName:pm.get(s?.effectivePlaylistId||s?.manualPlaylistId||'')||null,
+        track:actualTrack,position:s?.actualPosition||0,volume:s?.volume??55,mode:s?.mode||'MANUAL',manualPlaylistId:s?.manualPlaylistId||null,
+        desiredPlaying:!!s?.desiredPlaying,manualPlaying:s?.manualPlaying??true,schedule:s?.schedule||[],heartbeatAt:s?.heartbeatAt||null,lastError:s?.lastError||null,revision:s?.revision||0};
+    });
+  }
+  async library(u:any,q:any,source:any,offset:any,limit:any){
+    this.requireAdmin(u);
+    const search=clean(q,120),src=clean(source,20);
+    const where={status:{in:['READY','HIDDEN']},...(src&&['OWN','COLLECTION'].includes(src)?{source:src}:{}),...(search?{OR:[{title:{contains:search,mode:'insensitive' as const}},{artist:{contains:search,mode:'insensitive' as const}},{genre:{contains:search,mode:'insensitive' as const}}]}:{})};
+    const skip=Math.max(0,Math.min(100000,Number(offset)||0))|0,take=Math.max(1,Math.min(200,Number(limit)||100))|0;
+    const [tracks,total,usage]=await Promise.all([this.db.musicTrack.findMany({where,select:fields,orderBy:[{createdAt:'desc'},{id:'asc'}],skip,take}),this.db.musicTrack.count({where}),this.db.musicTrack.aggregate({where:{status:{in:['READY','HIDDEN']}},_sum:{sizeBytes:true},_count:true})]);
+    return {tracks,total,bytes:usage._sum.sizeBytes||0,count:usage._count,storageConfigured:this.storage.configured()};
+  }
+  async initUpload(u:any,b:any){
+    this.requireAdmin(u);
+    if(!this.storage.configured())throw new ServiceUnavailableException('Chưa cấu hình R2.');
+    const title=clean(b?.title),artist=clean(b?.artist),genre=clean(b?.genre,80),license=clean(b?.license,500);
+    const ext=clean(b?.extension,10).toLowerCase(),contentType=Object.hasOwn(MIME,ext)?MIME[ext]:undefined;
+    const sizeBytes=integer(b?.sizeBytes,1,MAX_BYTES);
+    const duration=finite(b?.duration??0,0,7200);
+    const sha256=clean(b?.sha256,64).toLowerCase();
+    if(!title||!contentType||!license||b?.rightsConfirmed!==true||! /^[a-f0-9]{64}$/.test(sha256))throw new BadRequestException('Thiếu tên, định dạng, SHA-256 hoặc xác nhận quyền sử dụng.');
+    let sourceUrl=clean(b?.sourceUrl,1000)||null;
+    if(sourceUrl){try{const p=new URL(sourceUrl);if(p.protocol!=='https:'&&p.protocol!=='http:')throw new Error();}catch{throw new BadRequestException('URL nguồn không hợp lệ.');}}
+    const source=b?.source==='COLLECTION'?'COLLECTION':'OWN';
+    const existing=await this.db.musicTrack.findUnique({where:{sha256}});
+    if(existing){
+      if(existing.status==='PENDING'){
+        if(existing.sizeBytes!==sizeBytes||existing.contentType!==contentType)throw new ConflictException('File trùng hash nhưng metadata khác.');
+        return {id:existing.id,duplicate:false,url:await this.storage.upload(existing.objectKey,contentType,sizeBytes),contentType};
+      }
+      return {id:existing.id,duplicate:true,status:existing.status};
+    }
+    const key='incoming/'+randomBytes(20).toString('hex')+'.'+ext;
+    let track;
+    try{track=await this.db.musicTrack.create({data:{title,artist,genre,license,sourceUrl,source,objectKey:key,contentType,sizeBytes,duration,sha256}});}
+    catch(e:any){if(e?.code==='P2002')throw new ConflictException('File đã được nhập. Thử lại.');throw e;}
+    return {id:track.id,duplicate:false,url:await this.storage.upload(key,contentType,sizeBytes),contentType};
+  }
+  async completeUpload(u:any,id:string){
+    this.requireAdmin(u);
+    const t=await this.db.musicTrack.findUnique({where:{id}});
+    if(!t)throw new NotFoundException('Không tìm thấy bản nhạc.');
+    if(t.status!=='PENDING')return {id:t.id,status:t.status};
+    let h;
+    try{h=await this.storage.head(t.objectKey);}catch{throw new BadRequestException('File chưa được upload hoàn tất lên R2.');}
+    if(h.ContentLength!==t.sizeBytes||h.ContentType!==t.contentType)throw new BadRequestException('File không đúng dung lượng hoặc định dạng đã khai báo.');
+    const finalKey=t.objectKey.replace(/^incoming\//,'tracks/');
+    // Different key prevents reusing a still-valid PUT URL to overwrite published music.
+    await this.storage.promote(t.objectKey,finalKey,h.ETag);
+    const result=await this.db.musicTrack.updateMany({where:{id,status:'PENDING',objectKey:t.objectKey},data:{status:'READY',objectKey:finalKey}});
+    if(result.count)await this.storage.remove(t.objectKey).catch(()=>undefined);
+    return {id,status:'READY'};
+  }
+  async editTrack(u:any,id:string,b:any){
+    this.requireAdmin(u);const t=await this.db.musicTrack.findUnique({where:{id}});
+    if(!t||t.status==='PENDING')throw new NotFoundException();
+    const data:any={};
+    for(const k of ['title','artist','genre','license'] as const)if(b?.[k]!==undefined){data[k]=clean(b[k],k==='license'?500:200);if((k==='title'||k==='license')&&!data[k])throw new BadRequestException('Không được để trống.');}
+    if(typeof b?.favorite==='boolean')data.favorite=b.favorite;
+    if(b?.status==='READY'||b?.status==='HIDDEN')data.status=b.status;
+    return this.db.musicTrack.update({where:{id},data,select:fields});
+  }
+  async preview(u:any,id:string){
+    this.requireAdmin(u);const t=await this.db.musicTrack.findUnique({where:{id}});
+    if(!t||t.status!=='READY')throw new NotFoundException('Bài hát chưa sẵn sàng.');
+    return {url:await this.storage.play(t.objectKey)};
+  }
+  async playlists(u:any){
+    this.requireAdmin(u);
+    return this.db.musicPlaylist.findMany({orderBy:{name:'asc'},include:{items:{orderBy:{position:'asc'},include:{track:{select:fields}}}}});
+  }
+  async savePlaylist(u:any,b:any,id?:string){
+    this.requireAdmin(u);const name=clean(b?.name,100);
+    if(!name||!Array.isArray(b?.trackIds)||b.trackIds.length>2000||b.trackIds.some((x:any)=>typeof x!=='string'))throw new BadRequestException('Playlist không hợp lệ.');
+    const ids:string[]=[...new Set<string>(b.trackIds)];
+    const n=await this.db.musicTrack.count({where:{id:{in:ids},status:{in:['READY','HIDDEN']}}});
+    if(n!==ids.length)throw new BadRequestException('Playlist có bài chưa sẵn sàng.');
+    const data={name,description:clean(b?.description,500),shuffle:b?.shuffle===true};
+    try{return await this.db.$transaction(async tx=>{
+      const p=id?await tx.musicPlaylist.update({where:{id},data}):await tx.musicPlaylist.create({data});
+      if(id)await tx.musicPlaylistItem.deleteMany({where:{playlistId:p.id}});
+      if(ids.length)await tx.musicPlaylistItem.createMany({data:ids.map((trackId,position)=>({playlistId:p.id,trackId,position}))});
+      return p;
+    });}catch(e:any){if(e?.code==='P2002')throw new ConflictException('Tên playlist đã tồn tại.');throw e;}
+  }
+  async deletePlaylist(u:any,id:string){
+    this.requireAdmin(u);
+    // Keep schedules and branch assignment explicit; no dangling IDs.
+    const stores=await this.db.musicStore.findMany({select:{manualPlaylistId:true,effectivePlaylistId:true,schedule:true}});
+    if(stores.some(s=>s.manualPlaylistId===id||s.effectivePlaylistId===id||(Array.isArray(s.schedule)&&s.schedule.some((r:any)=>r?.playlistId===id))))throw new ConflictException('Playlist đang được gán cho chi nhánh. Gỡ lịch và playlist trước.');
+    await this.db.musicPlaylist.delete({where:{id}});return {ok:true};
+  }
+  async configure(u:any,id:string,b:any){
+    this.requireAdmin(u);await this.store(id);
+    const data:any={revision:{increment:1}};
+    if(typeof b?.enabled==='boolean')data.enabled=b.enabled;
+    if(b?.volume!==undefined)data.volume=integer(b.volume,0,100);
+    if(b?.mode==='AUTO'||b?.mode==='MANUAL')data.mode=b.mode;
+    if(b?.manualPlaylistId!==undefined){
+      if(b.manualPlaylistId!==null&&!(await this.db.musicPlaylist.findUnique({where:{id:clean(b.manualPlaylistId)}})))throw new BadRequestException('Playlist không tồn tại.');
+      data.manualPlaylistId=b.manualPlaylistId===null?null:clean(b.manualPlaylistId);
+    }
+    if(b?.schedule!==undefined){
+      if(!Array.isArray(b.schedule)||b.schedule.length>25)throw new BadRequestException('Lịch phát không hợp lệ.');
+      const rules:MusicRule[]=b.schedule.map((r:any)=>{
+        if(!validTime(r?.start)||!validTime(r?.end)||r.start>=r.end||!Array.isArray(r.days)||!r.days.length||r.days.some((d:any)=>!Number.isInteger(d)||d<0||d>6)||typeof r.playlistId!=='string')throw new BadRequestException('Lịch phải trong cùng ngày, giờ bắt đầu nhỏ hơn giờ kết thúc.');
+        return {days:[...new Set<number>(r.days)],start:r.start,end:r.end,playlistId:r.playlistId};
+      });
+      for(let i=0;i<rules.length;i++)for(let k=i+1;k<rules.length;k++){const a=rules[i],c=rules[k];if(a.days.some(d=>c.days.includes(d))&&a.start<c.end&&c.start<a.end)throw new BadRequestException('Hai khung giờ bị chồng lấn.');}
+      const ids=[...new Set(rules.map(r=>r.playlistId))];
+      if(await this.db.musicPlaylist.count({where:{id:{in:ids}}})!==ids.length)throw new BadRequestException('Playlist không tồn tại.');
+      data.schedule=rules;
+    }
+    await this.db.musicStore.update({where:{branchId:id},data});
+    return {ok:true};
+  }
+  async pair(u:any,id:string,b:any){
+    this.requireAdmin(u);await this.store(id);
+    const key=randomBytes(32).toString('hex');
+    await this.db.musicStore.update({where:{branchId:id},data:{enabled:true,deviceName:clean(b?.deviceName,100)||'Máy phát cửa hàng',deviceHash:digest(key),leaseId:null,heartbeatAt:null,actualStatus:'OFFLINE',revision:{increment:1}}});
+    // Retain previous leaseUntil so a revoked machine has time to stop.
+    return {deviceKey:key,branchId:id};
+  }
+  async unpair(u:any,id:string){
+    this.requireAdmin(u);await this.store(id);
+    await this.db.musicStore.update({where:{branchId:id},data:{deviceHash:null,deviceName:null,leaseId:null,heartbeatAt:null,actualStatus:'OFFLINE',revision:{increment:1}}});
+    return {ok:true};
+  }
+  async command(u:any,id:string,b:any){
+    this.requireAdmin(u);const s=await this.store(id);
+    const data:any={revision:{increment:1}};
+    switch(b?.action){
+      case 'PLAY': data.mode='MANUAL';data.manualPlaying=true;data.pauseUntil=null;data.manualPlaylistId=s.effectivePlaylistId||s.manualPlaylistId;break;
+      case 'PAUSE': data.mode='MANUAL';data.manualPlaying=false;data.manualPlaylistId=s.effectivePlaylistId||s.manualPlaylistId;break;
+      case 'AUTO': data.mode='AUTO';data.pauseUntil=null;break;
+      case 'VOLUME':data.volume=integer(b.volume,0,100);break;
+      case 'PLAYLIST': {
+        const p=await this.db.musicPlaylist.findUnique({where:{id:clean(b.playlistId)}});if(!p)throw new BadRequestException('Playlist không tồn tại.');
+        Object.assign(data,{mode:'MANUAL',manualPlaylistId:p.id,manualPlaying:true,pauseUntil:null,cursor:0});break;
+      }
+      case 'NEXT': case 'PREVIOUS': {
+        const p=await this.queue(s.effectivePlaylistId||s.manualPlaylistId);
+        data.cursor=nextIndex(s.cursor,p.items.length,b.action==='NEXT'?1:-1,p.shuffle);break;
+      }
+      default:throw new BadRequestException('Lệnh không hợp lệ.');
+    }
+    const updated=await this.db.musicStore.updateMany({where:{branchId:id,revision:s.revision},data});
+    if(!updated.count)throw new ConflictException('Trạng thái vừa thay đổi. Vui lòng thử lại.');
+    return {ok:true};
+  }
+  private async queue(pid:string|null){
+    const p=pid?await this.db.musicPlaylist.findUnique({where:{id:pid},include:{items:{where:{track:{status:'READY'}},orderBy:{position:'asc'},include:{track:true}}}}):null;
+    return {items:p?.items||[],shuffle:!!p?.shuffle};
+  }
+  private async verifyDevice(u:any,id:string,b:any){
+    this.authorizeBranch(u,id,true);
+    const key=clean(b?.deviceKey,64),leaseId=clean(b?.leaseId,100);
+    if(!/^[a-f0-9]{64}$/.test(key)||! /^[a-f0-9-]{36}$/.test(leaseId))throw new ForbiddenException('Thiết bị chưa được ghép.');
+    await this.branch(id);
+    const s=await this.db.musicStore.findUnique({where:{branchId:id}});
+    if(!s||!s.enabled||s.deviceHash!==digest(key))throw new ForbiddenException('Máy phát chưa được cấp quyền hoặc đã bị tắt.');
+    return {s,leaseId,hash:digest(key)};
+  }
+  async tick(u:any,id:string,b:any){
+    const {s,leaseId,hash}=await this.verifyDevice(u,id,b);
+    const now=new Date();
+    // Single lease, atomic in PostgreSQL, including across backend replicas.
+    const held=await this.db.musicStore.updateMany({where:{branchId:id,enabled:true,deviceHash:hash,OR:[{leaseId},{leaseUntil:null},{leaseUntil:{lte:now}}]},data:{leaseId,leaseUntil:new Date(now.getTime()+LEASE_MS),heartbeatAt:now}});
+    if(!held.count)throw new ConflictException('Máy phát đang hoạt động ở tab khác. Hãy đóng tab đó và chờ tối đa 36 giây.');
+    let cur=await this.db.musicStore.findUniqueOrThrow({where:{branchId:id}});
+    if(cur.leaseId!==leaseId||cur.deviceHash!==hash||!cur.enabled)throw new ForbiddenException();
+    const rule=cur.mode==='AUTO'?selectRule((Array.isArray(cur.schedule)?cur.schedule:[]) as MusicRule[],now):null;
+    const playlistId=cur.mode==='AUTO'?(rule?.playlistId||null):cur.manualPlaylistId;
+    const intended=(cur.mode==='AUTO'?!!rule:cur.manualPlaying)&&(!cur.pauseUntil||cur.pauseUntil<=now);
+    let queue=await this.queue(playlistId);
+    let cursor=playlistId===cur.effectivePlaylistId?Math.min(cur.cursor,Math.max(0,queue.items.length-1)):0;
+    const desiredPlaying=intended&&queue.items.length>0;
+    const changed=playlistId!==cur.effectivePlaylistId||desiredPlaying!==cur.desiredPlaying||cursor!==cur.cursor;
+    const match=b?.revision===cur.revision&&b?.loadedTrackId===queue.items[cursor]?.trackId;
+    const advance=!changed&&match&&desiredPlaying&&b?.advance===true;
+    if(advance)cursor=nextIndex(cursor,queue.items.length,1,queue.shuffle);
+    if(changed||advance){
+      const cas=await this.db.musicStore.updateMany({where:{branchId:id,revision:cur.revision,leaseId,deviceHash:hash,enabled:true},data:{effectivePlaylistId:playlistId,desiredPlaying,cursor,revision:{increment:1}}});
+      if(!cas.count)throw new ConflictException('Lệnh mới vừa đến. Đang đồng bộ lại.');
+      cur=await this.db.musicStore.findUniqueOrThrow({where:{branchId:id}});
+    }
+    if(cur.leaseId!==leaseId||cur.deviceHash!==hash||!cur.enabled)throw new ForbiddenException();
+    const track=queue.items[cursor]?.track||null;
+    // A racing admin command must not receive a stale queue/revision pair.
+    if(cur.effectivePlaylistId!==playlistId||cur.cursor!==cursor||cur.desiredPlaying!==desiredPlaying)throw new ConflictException('Đang cập nhật playlist.');
+    const status=['PLAYING','PAUSED','BUFFERING','BLOCKED','ERROR','STOPPED'].includes(b?.status)?b.status:'STOPPED';
+    if(b?.revision===cur.revision && ((!desiredPlaying && status!=="PLAYING")||(!track&&!b?.loadedTrackId)||track?.id===b?.loadedTrackId)){
+      await this.db.musicStore.updateMany({where:{branchId:id,revision:cur.revision,leaseId,deviceHash:hash},data:{actualRevision:cur.revision,actualStatus:status,actualTrackId:track?.id===b?.loadedTrackId?track?.id||null:null,actualPosition:typeof b.position==='number'&&Number.isFinite(b.position)?Math.min(7200,Math.max(0,b.position)):0,lastError:clean(b?.error,400)||null}});
+    }
+    const shouldLoad=track&&desiredPlaying&&(b?.loadedTrackId!==track.id||b?.refreshUrl===true);
+    return {revision:cur.revision,playing:desiredPlaying,volume:cur.volume,playlistId,track:track?{id:track.id,title:track.title,artist:track.artist,duration:track.duration}:null,
+      url:shouldLoad?await this.storage.play(track.objectKey):null,leaseMs:LEASE_MS};
+  }
+  async local(u:any,id:string,b:any){
+    const {s,leaseId,hash}=await this.verifyDevice(u,id,b);
+    if(s.leaseId!==leaseId||!s.leaseUntil||s.leaseUntil<=new Date())throw new ForbiddenException('Tab này không giữ quyền phát.');
+    const data:any={revision:{increment:1}};
+    if(b.action==='VOLUME')data.volume=integer(b.volume,30,75);
+    else if(b.action==='PAUSE')data.pauseUntil=new Date(Date.now()+600000);
+    else if(b.action==='RESUME')data.pauseUntil=null;
+    else throw new BadRequestException('Lệnh không hợp lệ.');
+    const r=await this.db.musicStore.updateMany({where:{branchId:id,revision:s.revision,leaseId,deviceHash:hash},data});
+    if(!r.count)throw new ConflictException('Thử lại.');
+    return {ok:true};
+  }
+  async release(u:any,id:string,b:any){
+    const {leaseId,hash}=await this.verifyDevice(u,id,b);
+    await this.db.musicStore.updateMany({where:{branchId:id,leaseId,deviceHash:hash},data:{leaseId:null,leaseUntil:null,actualStatus:'OFFLINE',heartbeatAt:null}});
+    return {ok:true};
+  }
+}

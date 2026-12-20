@@ -45,9 +45,12 @@ import { WebsiteCommerceModule } from "./website-commerce/website-commerce.modul
 import { BusinessReportModule } from "./business-report/business-report.module";
 import { WebsiteInspirationModule } from './website-inspiration/website-inspiration.module';
 
+import { MusicModule } from "./music/music.module";
+
 @Module({
   imports: [
     PrismaModule,
+    MusicModule,
     AuthModule,
     ProductModule,
     OrderModule,
