@@ -1608,6 +1608,192 @@ export class OrderService implements OnModuleInit {
       CREATE INDEX IF NOT EXISTS "CashVoucher_paymentSourceId_createdAt_idx"
       ON "CashVoucher" ("paymentSourceId", "createdAt");
     `);
+    await tx.$executeRawUnsafe(`
+      CREATE INDEX IF NOT EXISTS "CashVoucher_orderRefId_service_idx"
+      ON "CashVoucher" ("orderRefId") WHERE "refType" = 'POS_SERVICE';
+    `);
+  }
+
+  // Draft-only metadata, deliberately not a Payment or CashVoucher table.
+  private async ensureOrderDraftFinancialTable(tx: any) {
+    await tx.$executeRawUnsafe(`
+      CREATE TABLE IF NOT EXISTS "OrderDraftFinancial" (
+        "orderId" TEXT PRIMARY KEY REFERENCES "Order"("id") ON DELETE CASCADE,
+        "payload" JSONB NOT NULL,
+        "createdAt" TIMESTAMP NOT NULL DEFAULT NOW()
+      )
+    `);
+  }
+
+  private async attachOrderServiceDetails<T extends { id: string; status?: any; finalAmount?: any }>(
+    orders: T[], db: any = this.prisma, detail = false,
+  ) {
+    if (!orders.length) return orders.map(order => ({ ...order, orderServices: [], serviceTotal: 0, confirmedServiceTotal: 0, orderTotalWithServices: this.toNumber(order.finalAmount), hasDraftFinancials: false, draftFinancials: null, draftServiceSources: [] }));
+    const ids = orders.map(o => String(o.id));
+    const draftIds = orders.filter(o => o.status === OrderStatus.NEW).map(o => String(o.id));
+    const schema = await db.$queryRawUnsafe(`
+      SELECT to_regclass('"OrderDraftFinancial"') IS NOT NULL AS "hasDraft",
+        EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('"CashVoucher"')
+          AND attname = 'orderRefId' AND NOT attisdropped) AS "hasVouchers"
+    `);
+    const pending: any[] = schema?.[0]?.hasDraft && draftIds.length
+      ? await db.$queryRaw(Prisma.sql`SELECT "orderId", "payload" FROM "OrderDraftFinancial" WHERE "orderId" IN (${Prisma.join(draftIds)})`)
+      : [];
+    const vouchers: any[] = schema?.[0]?.hasVouchers
+      ? await db.$queryRaw(Prisma.sql`
+          SELECT "id", "orderRefId", "paymentSourceId", "amount", "note", "confirmedAt"
+          FROM "CashVoucher"
+          WHERE "orderRefId" IN (${Prisma.join(ids)})
+          AND "refType" = 'POS_SERVICE' AND "status" = 'CONFIRMED'
+          AND "direction" = 'IN' AND "amount" > 0
+          AND "id" LIKE 'cv_service_%'
+          ORDER BY "createdAt", "id"
+        `) : [];
+    const pendingMap = new Map<string, any>(pending.map(r => [String(r.orderId), r.payload]));
+    const voucherMap = new Map<string, any[]>();
+    for (const row of vouchers) {
+      const key = String(row.orderRefId);
+      const entries = voucherMap.get(key) || [];
+      entries.push(row);
+      voucherMap.set(key, entries);
+    }
+    const sourceIds = [...new Set([
+      ...vouchers.map(r => String(r.paymentSourceId || "")),
+      ...pending.flatMap(r => Array.isArray(r.payload?.services) ? r.payload.services.map((p: any) => String(p.sourceId || "")) : []),
+    ].filter(Boolean))];
+    const branchId = detail ? String((orders[0] as any).branchId || "") : "";
+    const sources: any[] = !sourceIds.length && !(detail && pending.length) ? [] :
+      await db.paymentSource.findMany({
+        where: {
+          OR: [
+            ...(sourceIds.length ? [{ id: { in: sourceIds } }] : []),
+            ...(detail && pending.length && branchId ? [{ isActive: true, OR: [{ branchId: null }, { branchId }] }] : []),
+          ],
+        },
+      });
+    const sourceMap = new Map(sources.map(source => [String(source.id), source]));
+    const validAmount = (value: any) => { const n = Number(value); return Number.isFinite(n) && n > 0 ? n : 0; };
+    return orders.map(order => {
+      // An approval may commit between the batched reads. Once the matching
+      // service receipts are confirmed, never add the stale draft a second time.
+      const draft = (voucherMap.get(String(order.id)) || []).length ? null : pendingMap.get(String(order.id)) || null;
+      const draftLines = (Array.isArray(draft?.services) ? draft.services : []).map((p: any, index: number) => ({
+        id: `draft-${index}`, index, amount: validAmount(p.amount), note: String(p.note || ""),
+        sourceId: String(p.sourceId || ""), sourceName: sourceMap.get(String(p.sourceId || ""))?.name || null,
+        status: "DRAFT", confirmedAt: null,
+      }));
+      const confirmedLines = (voucherMap.get(String(order.id)) || []).map(row => {
+        const rawNote = String(row.note || "");
+        // Old receipt memos include the order code and a formatted amount. Keep
+        // the employee's actual note, not the repeating bookkeeping prefix.
+        const marker = rawNote.indexOf(" · ");
+        return {
+          id: String(row.id), amount: validAmount(row.amount),
+          note: marker >= 0 ? rawNote.slice(marker + 3) : rawNote,
+          sourceId: String(row.paymentSourceId || ""), sourceName: sourceMap.get(String(row.paymentSourceId || ""))?.name || null,
+          status: "CONFIRMED", confirmedAt: row.confirmedAt || null,
+        };
+      });
+      const orderServices = [...draftLines, ...confirmedLines].filter(p => p.amount > 0);
+      const serviceTotal = orderServices.reduce((sum, p) => sum + p.amount, 0);
+      const confirmedServiceTotal = confirmedLines.reduce((sum, p) => sum + p.amount, 0);
+      const draftServiceSources = detail && draft ? sources.filter(source =>
+        source.isActive && (!source.branchId || String(source.branchId) === branchId) &&
+        String(source.type || "").toUpperCase() !== "COD"
+      ).map(source => ({ id: String(source.id), name: String(source.name || source.code || source.id) })) : [];
+      return {
+        ...order, orderServices, serviceTotal, confirmedServiceTotal,
+        orderTotalWithServices: this.toNumber(order.finalAmount) + serviceTotal,
+        hasDraftFinancials: !!draft, draftFinancials: detail ? draft : null, draftServiceSources,
+      };
+    });
+  }
+
+  private async getOrderDraftFinancial(tx: any, orderId: string) {
+    const table = await tx.$queryRawUnsafe(
+      `SELECT to_regclass('"OrderDraftFinancial"') IS NOT NULL AS "exists"`,
+    );
+    if (!table?.[0]?.exists) return null;
+    const rows = await tx.$queryRawUnsafe(
+      `SELECT "payload" FROM "OrderDraftFinancial" WHERE "orderId" = $1`, orderId,
+    );
+    return rows?.[0]?.payload || null;
+  }
+
+  private async clearOrderDraftFinancial(tx: any, orderId: string) {
+    await tx.$executeRawUnsafe(
+      `DELETE FROM "OrderDraftFinancial" WHERE "orderId" = $1`, orderId,
+    );
+  }
+
+  // Caller locks Order first; posting, state transition and removing the draft
+  // all happen in the same transaction. Retries cannot post a second time.
+  private async postOrderDraftFinancial(tx: any, order: any, draft: any, user: any) {
+    if (!user?.id || !order.branchId ||
+        !Array.isArray(draft.payments) || !Array.isArray(draft.services)) {
+      throw new BadRequestException("Thông tin thanh toán nháp không hợp lệ.");
+    }
+    const payments = draft.payments as Array<{ paymentSourceId: string; amount: number; note?: string }>;
+    const services = draft.services as Array<{ sourceId: string; amount: number; note: string }>;
+    if (services.some(p => !p || !String(p.sourceId || "").trim())) {
+      throw new BadRequestException("Chọn nguồn tiền cho từng khoản dịch vụ trong chi tiết đơn nháp trước khi duyệt.");
+    }
+    if (payments.length > 100 || services.length > 20 ||
+        payments.some(p => !p || !p.paymentSourceId || !Number.isSafeInteger(p.amount) || p.amount <= 0) ||
+        services.some(p => !p || !p.sourceId || !Number.isSafeInteger(p.amount) || p.amount <= 0 ||
+          typeof p.note !== "string" || !p.note.trim() || p.note.length > 200)) {
+      throw new BadRequestException("Khoản tiền dự kiến không hợp lệ.");
+    }
+    const goodsPaid = payments.reduce((sum,p) => sum + p.amount, 0);
+    const finalAmount = this.toNumber(order.finalAmount);
+    if (!Number.isSafeInteger(goodsPaid) || goodsPaid > finalAmount) {
+      throw new BadRequestException("Tiền hàng dự kiến vượt giá trị đơn đã sửa. Kiểm tra lại đơn nháp trước khi duyệt.");
+    }
+    // Refuse ambiguous out-of-band financial changes instead of double posting.
+    if (await tx.payment.count({ where: { orderId: order.id } })) {
+      throw new BadRequestException("Đơn nháp đã có giao dịch thanh toán. Cần đối soát trước khi duyệt.");
+    }
+    const ids = [...new Set([...payments.map(p => p.paymentSourceId), ...services.map(p => p.sourceId)])];
+    const sources: any[] = ids.length ? await tx.paymentSource.findMany({ where: { id: { in: ids } } }) : [];
+    const sourceMap = new Map(sources.map(source => [String(source.id), source]));
+    if (ids.some(id => {
+      const source = sourceMap.get(id);
+      return !source?.isActive || (source.branchId && source.branchId !== order.branchId) ||
+        String(source.type).toUpperCase() === "COD";
+    })) throw new BadRequestException("Nguồn tiền dự kiến đã thay đổi. Kiểm tra trước khi duyệt.");
+    const now = new Date();
+    if (payments.length) await tx.payment.createMany({
+      data: payments.map(p => ({
+        orderId: order.id, amount: new Prisma.Decimal(p.amount), status: PaymentStatus.PAID,
+        method: sourceMap.get(p.paymentSourceId).name, paymentSourceId: p.paymentSourceId,
+        note: p.note || null, paidAt: now,
+      })),
+    });
+
+    for (const [i, extra] of services.entries()) {
+      const voucherCode = await this.generateOrderCashVoucherCode(tx, "RECEIPT");
+      await tx.$executeRawUnsafe(
+        `INSERT INTO "CashVoucher" (
+          "id","code","voucherCode","direction","voucherType","type","status",
+          "branchId","paymentSourceId","amount","category","title","refType","orderRefId","note",
+          "partnerName","partnerPhone","customerName","customerPhone",
+          "createdById","createdByName","staffId","staffName","confirmedById","confirmedByName",
+          "confirmedAt","createdAt","updatedAt"
+        ) VALUES (
+          $1,$2,$2,'IN','Dịch vụ POS','RECEIPT','CONFIRMED',
+          $3,$4,$5,'Dịch vụ POS',$6,'POS_SERVICE',$7,$8,
+          $9,$10,$9,$10,$11,$12,$11,$12,$11,$12,$13,$13,NOW()
+        )`,
+        `cv_service_${order.id}_${i+1}`, voucherCode, order.branchId, extra.sourceId, extra.amount,
+        `Dịch vụ đơn hàng #${i+1} · ${order.orderCode}`, order.id,
+        `${order.orderCode} | Dịch vụ đơn hàng +${extra.amount.toLocaleString("vi-VN")}đ · ${extra.note.trim()}`,
+        order.customerName || "Khách hàng", order.customerPhone || null, user.id,
+        user.name || user.code || null, now,
+      );
+    }
+    await this.clearOrderDraftFinancial(tx, order.id);
+    return goodsPaid <= 0 ? PaymentStatus.UNPAID :
+      goodsPaid >= finalAmount ? PaymentStatus.PAID : PaymentStatus.PARTIAL;
   }
 
   private async generateOrderCashVoucherCode(tx: any, type: "RECEIPT" | "PAYMENT") {
@@ -1808,6 +1994,68 @@ export class OrderService implements OnModuleInit {
     return {enabled, sourceIds:sources.filter(posPayosSourceAllowed).map(x=>x.id), bankConfigured:channels.length>0, qrAccounts, active:active?service.view(active):null};
   }
 
+  // Re-evaluate configured transfer rules before issuing a new payOS intent or
+  // saving a manual POS order. Existing paid/pinned payOS intents are not changed.
+  // Legacy rules without a stable account key remain compatible with the old
+  // client until the administrator explicitly assigns their QR account.
+  private async assertConfiguredPosTransferRule(
+    db: Prisma.TransactionClient, branchId: string, phone: string | null,
+    goodsDue: number, payments: any[], sources: Map<string, any>
+  ) {
+    const transfers = payments.filter(payment => posPayosSourceAllowed(sources.get(String(payment.paymentSourceId))));
+    if (!transfers.length) return;
+    const tables = await db.$queryRawUnsafe<Array<{ exists: boolean }>>(
+      `SELECT to_regclass('"PosPaymentRule"') IS NOT NULL AS "exists"`
+    );
+    if (!tables[0]?.exists) return;
+    const rows = await db.$queryRawUnsafe<Array<{
+      kind: string; operator: string; threshold: number; paymentSourceId: string; qrAccountId: string;
+    }>>(
+      `SELECT "kind", "operator", "threshold", "paymentSourceId", "qrAccountId"
+       FROM "PosPaymentRule" WHERE "enabled" = TRUE AND "branchId" = $1
+       ORDER BY "priority" ASC, "createdAt" ASC`, branchId
+    );
+    if (!rows.length) return;
+    const ruleSources = await db.paymentSource.findMany({
+      where: { id: { in: rows.map(row => row.paymentSourceId) }, isActive: true },
+    });
+    const allowedSources = new Map(ruleSources.filter(source => !source.branchId || source.branchId === branchId).map(source => [String(source.id), source]));
+    const rules = rows.filter(row => allowedSources.has(row.paymentSourceId));
+    if (!rules.some(row => /^\d{6}:.+$/.test(row.qrAccountId))) return;
+    const normalizedPhone = String(phone || "").replace(/\D/g, "");
+    let purchases: number | null = null;
+    if (normalizedPhone && rules.some(row => row.kind !== "amount")) {
+      if (normalizedPhone.length < 9 || normalizedPhone.length > 15)
+        throw new BadRequestException("Kiểm tra SĐT để áp dụng quy tắc nguồn tiền.");
+      const history = await db.$queryRawUnsafe<Array<{ count: bigint }>>(
+        `SELECT COUNT(DISTINCT "id")::bigint AS count FROM "Order"
+         WHERE (regexp_replace(COALESCE("customerPhone", ''), '[^0-9]', '', 'g') = $1
+         OR regexp_replace(COALESCE("shippingPhone", ''), '[^0-9]', '', 'g') = $1)
+         AND "status"::text IN ('APPROVED', 'PACKING', 'SHIPPED', 'COMPLETED')`, normalizedPhone
+      );
+      purchases = Number(history[0]?.count || 0);
+    }
+    const rule = rules.find(row => {
+      const value = row.kind === "amount" ? goodsDue : purchases;
+      if (value === null) return false;
+      if (row.kind === "first_purchase") return value === 0;
+      if (row.kind === "returning") return value > 0;
+      if (row.kind !== "amount" && row.kind !== "purchase_count") return false;
+      return row.operator === "gte" ? value >= row.threshold : value <= row.threshold;
+    });
+    if (!rule || !posPayosSourceAllowed(allowedSources.get(rule.paymentSourceId)) ||
+        !/^\d{6}:.+$/.test(rule.qrAccountId)) return;
+    const accounts = await this.getPosBankAccounts(db);
+    // Validate the actual account in storage, not an ID alone (slots can be reused).
+    for (const payment of transfers) {
+      const account = this.posPayosSelectedAccount(payment, accounts);
+      const key = account ? posPayosBankBin(account) + ":" + String(account.accountNumber || "").replace(/\s/g, "") : "";
+      if (String(payment.paymentSourceId) !== rule.paymentSourceId || key !== rule.qrAccountId) {
+        throw new BadRequestException("Nguồn tiền/STK không khớp quy tắc POS hiện tại. Tải lại POS và kiểm tra trước khi thanh toán.");
+      }
+    }
+  }
+
   async posPayosStart(input:any,user:any) {
     const service=this.posPayos(),staff=service.staff(user);
     if(!posPayosEnabled()) throw new BadRequestException("POS payOS chưa bật.");
@@ -1844,6 +2092,7 @@ export class OrderService implements OnModuleInit {
     if(!Number.isSafeInteger(discountAmount)||discountAmount<0)throw new BadRequestException("Giảm giá không hợp lệ.");
     const total=Math.max(0,Number(result.subtotal)-Number(result.totalDiscountAmount||0)-discountAmount);
     if(!Number.isSafeInteger(total)||total<=0||payments.reduce((n:number,x:any)=>n+x.amount,0)!==total)throw new BadRequestException("Giá/khuyến mại đã thay đổi hoặc số tiền chưa khớp. Kiểm tra lại POS trước khi tạo QR.");
+    await this.assertConfiguredPosTransferRule(this.prisma, branchId, customerPhone, total, payments, sourceMap);
     const payload={salesChannel:"POS",isPosSale:true,branchId,customerName:customerName||"Khách POS",customerPhone,note:String(body.note||"").slice(0,2000),mode:"approve",discountAmount,payments,paidAmount:total,paymentNote:"Thanh toán POS",items};
     return service.prepare({staffId:staff,branchId,amount:row.amount,total,sourceId:source.id,sourceName:source.name,paymentIndex,bankBin,accountNumber:String(account.accountNumber).replace(/\s/g,""),accountName:String(account.accountName),payload,receipt:{
       createdAt:new Date().toISOString(),branchName:String(branch.name||branchId),customerPhone,note:String(body.note||""),
@@ -1916,6 +2165,39 @@ export class OrderService implements OnModuleInit {
         throw new BadRequestException("Khoản dịch vụ POS không hợp lệ.");
       }
       await this.ensureOrderCashVoucherTable(this.prisma);
+    }
+
+    // Manual draft data is separate from accounting. The new client sends it
+    // only in draftFinancials, never as actual paid payments or service receipts.
+    const draftInput = body.draftFinancials;
+    if (draftInput != null && (mode !== "draft" || !user?.id || posPayosCode !== undefined ||
+        body.isPosSale === true || typeof draftInput !== "object" ||
+        !Array.isArray(draftInput.payments) || !Array.isArray(draftInput.services) ||
+        draftInput.payments.length > 100 || draftInput.payments.some((p: any) =>
+          !p || !Number.isSafeInteger(p.amount) || p.amount <= 0 ||
+          typeof p.paymentSourceId !== "string" || !p.paymentSourceId.trim()))) {
+      throw new BadRequestException("Thông tin thanh toán dự kiến không hợp lệ.");
+    }
+    const orderServices: Array<{ amount: number; note: string; sourceId: string }> =
+      draftInput != null ? draftInput.services : body.orderServices == null ? [] : body.orderServices;
+    if (!Array.isArray(orderServices) || orderServices.length > 20 ||
+        orderServices.some(extra => !extra || !Number.isSafeInteger(extra.amount) ||
+          extra.amount <= 0 || extra.amount > 999999999999 ||
+          typeof extra.note !== "string" || !extra.note.trim() || extra.note.length > 200 ||
+          typeof extra.sourceId !== "string" || (mode !== "draft" && !extra.sourceId.trim()))) {
+      throw new BadRequestException("Khoản dịch vụ đơn hàng không hợp lệ.");
+    }
+    if (orderServices.length) {
+      if (!user?.id || services.length || body.isPosSale === true || posPayosCode !== undefined) {
+        throw new BadRequestException("Dịch vụ đơn hàng không hợp lệ.");
+      }
+      await this.ensureOrderCashVoucherTable(this.prisma);
+    }
+    // Also support the immediately preceding Create Order client on draft requests.
+    const deferDraftFinance = mode === "draft" && (draftInput != null || orderServices.length > 0);
+    if (deferDraftFinance) {
+      if (services.length) throw new BadRequestException("Không kết hợp dịch vụ nháp và POS.");
+      await this.ensureOrderDraftFinancialTable(this.prisma);
     }
 
     const createdOrder = await this.prisma.$transaction(
@@ -2162,7 +2444,7 @@ export class OrderService implements OnModuleInit {
 
         const requestedPaidAmountNumber = this.toNumber(body.paidAmount || 0);
 
-        const rawPayments = Array.isArray(body.payments)
+        const rawPayments = draftInput != null ? draftInput.payments : Array.isArray(body.payments)
           ? body.payments
           : body.paymentSourceId || requestedPaidAmountNumber > 0
             ? [
@@ -2212,7 +2494,7 @@ export class OrderService implements OnModuleInit {
         }
 
         const paymentSourceIds: string[] = Array.from(
-          new Set(cleanedPayments.map((payment: any) => String(payment.paymentSourceId)))
+          new Set([...cleanedPayments.map((payment: any) => String(payment.paymentSourceId)), ...orderServices.map(extra => extra.sourceId).filter(Boolean)])
         );
 
         const paymentSources = paymentSourceIds.length
@@ -2231,6 +2513,11 @@ export class OrderService implements OnModuleInit {
               `Nguồn tiền không tồn tại: ${payment.paymentSourceId}`
             );
           }
+        }
+
+        if (body.isPosSale === true && !posPayosRecord && mode !== "draft" && branchId) {
+          await this.assertConfiguredPosTransferRule(tx, branchId, customerPhone,
+            finalAmountNumber, cleanedPayments, paymentSourceMap);
         }
 
         // Keep legacy POS for other banks even when the ledger source is the same.
@@ -2268,6 +2555,22 @@ export class OrderService implements OnModuleInit {
             }
             row.amount -= item.amount;
             serviceMemos.push(`Dịch vụ POS +${item.amount.toLocaleString("vi-VN")}đ · ${item.note.trim()}`);
+          }
+        }
+        if (orderServices.length || deferDraftFinance) {
+          const validSource = (id: string) => {
+            const source = paymentSourceMap.get(id);
+            return source?.isActive && (!source.branchId || source.branchId === branchId) &&
+              String(source.type).toUpperCase() !== "COD";
+          };
+          const goodsPaid = cleanedPayments.reduce((sum: number, payment: any) => sum + payment.amount, 0);
+          if (!branchId || !Number.isSafeInteger(goodsPaid) || goodsPaid > finalAmountNumber ||
+              cleanedPayments.some((payment: any) => !Number.isSafeInteger(payment.amount) || !validSource(String(payment.paymentSourceId))) ||
+              orderServices.some(extra => (mode !== "draft" || !!extra.sourceId.trim()) && !validSource(extra.sourceId))) {
+            throw new BadRequestException("Kiểm tra tiền hàng và nguồn tiền thực thu của dịch vụ.");
+          }
+          for (const extra of orderServices) {
+            serviceMemos.push(`${deferDraftFinance ? "Dịch vụ dự kiến" : "Dịch vụ đơn hàng"} +${extra.amount.toLocaleString("vi-VN")}đ · ${extra.note.trim()}`);
           }
         }
         const serviceMemo = serviceMemos.join(" | ");
@@ -2343,7 +2646,7 @@ export class OrderService implements OnModuleInit {
         const shouldCompleteCounterSale =
           isInstantCounterSale && mode !== "draft";
 
-        const initialPaymentStatus = paymentStatus;
+        const initialPaymentStatus = deferDraftFinance ? PaymentStatus.UNPAID : paymentStatus;
 
         const initialFulfillmentStatus = shouldCompleteCounterSale
           ? FulfillmentStatus.FULFILLED
@@ -2439,7 +2742,16 @@ export class OrderService implements OnModuleInit {
           })),
         });
 
-        if (normalizedPayments.length) {
+        if (deferDraftFinance) {
+          await tx.$executeRawUnsafe(
+            `INSERT INTO "OrderDraftFinancial" ("orderId","payload") VALUES ($1,$2::jsonb)`,
+            order.id, JSON.stringify({
+              payments: normalizedPayments.map((p: any) => ({ paymentSourceId: String(p.paymentSourceId), amount: p.amount, note: p.note || null })),
+              services: orderServices.map(p => ({ amount: p.amount, note: p.note.trim(), sourceId: p.sourceId })),
+            }),
+          );
+        }
+        if (!deferDraftFinance && normalizedPayments.length) {
           await tx.payment.createMany({
             data: normalizedPayments.map((payment: any, index: number) => {
               const source = paymentSourceMap.get(String(payment.paymentSourceId!))!;
@@ -2466,7 +2778,7 @@ export class OrderService implements OnModuleInit {
 
         // A separate confirmed receipt is counted alongside Payment in Finance Daily.
         // Keep this in the order transaction, including when two receipts have equal amounts.
-        for (const [i, extra] of services.entries()) {
+        for (const [i, extra] of (deferDraftFinance ? [] : [...services, ...orderServices]).entries()) {
           const voucherCode = await this.generateOrderCashVoucherCode(tx, "RECEIPT");
           await tx.$executeRawUnsafe(
             `INSERT INTO "CashVoucher" (
@@ -2481,8 +2793,8 @@ export class OrderService implements OnModuleInit {
               $9,$10,$9,$10,$11,$12,$11,$12,$11,$12,$13,$13,NOW()
             )`,
             `cv_service_${order.id}_${i+1}`, voucherCode, branchId, extra.sourceId, extra.amount,
-            `Dịch vụ POS #${i+1} · ${order.orderCode}`, order.id, `${order.orderCode} | ${serviceMemos[i]}`,
-            customerName || "Khách POS", customerPhone || null, user?.id || null,
+            `${orderServices.length ? "Dịch vụ đơn hàng" : "Dịch vụ POS"} #${i+1} · ${order.orderCode}`, order.id, `${order.orderCode} | ${serviceMemos[i]}`,
+            customerName || (orderServices.length ? "Khách hàng" : "Khách POS"), customerPhone || null, user?.id || null,
             user?.name || user?.code || null, order.createdAt,
           );
         }
@@ -2578,7 +2890,7 @@ export class OrderService implements OnModuleInit {
               lineTotal: item.lineTotal,
             })),
             shipment: null,
-            payments: normalizedPayments.map((payment: any,index:number) => {
+            payments: (deferDraftFinance ? [] : normalizedPayments).map((payment: any,index:number) => {
               const source = paymentSourceMap.get(String(payment.paymentSourceId!))!;
 
               return {
@@ -2798,8 +3110,12 @@ export class OrderService implements OnModuleInit {
       console.error("[MOBILE_PUSH_NEW_ORDER_FAILED]", error);
     }
 
+    const [orderWithServices] = await this.attachOrderServiceDetails([finalOrder]);
     return {
-      ...this.mapOrderResponse(finalOrder),
+      ...this.mapOrderResponse(orderWithServices),
+      ...(deferDraftFinance
+        ? { draftFinancialSaved: true, orderServiceDraftCount: orderServices.length, orderServiceReceiptCount: 0 }
+        : orderServices.length ? { orderServiceReceiptCount: orderServices.length } : {}),
       negativeStockWarnings,
       hasNegativeStockWarning: negativeStockWarnings.length > 0,
     };
@@ -3989,7 +4305,8 @@ export class OrderService implements OnModuleInit {
     const ordersWithCodReconciliation = await this.attachCodReconciliationFields(ordersWithPartialCod);
     const ordersWithSettlement = await this.attachReturnSettlementToList(ordersWithCodReconciliation);
     const ordersWithBadges = await this.attachReturnAndPartialBadgesToList(ordersWithSettlement);
-    const data = ordersWithBadges.map((order) => this.mapOrderListResponse(order));
+    const ordersWithServices = await this.attachOrderServiceDetails(ordersWithBadges);
+    const data = ordersWithServices.map((order) => this.mapOrderListResponse(order));
 
     return {
       data,
@@ -4252,9 +4569,10 @@ export class OrderService implements OnModuleInit {
     } catch (error) {
       // Database chưa tạo bảng đối soát nội thành vẫn xem đơn hàng bình thường.
     }
+    const [orderWithServices] = await this.attachOrderServiceDetails([orderWithAssignedStaff], this.prisma, true);
     return {
       ...this.mapOrderResponse({
-        ...orderWithAssignedStaff,
+        ...orderWithServices,
         items: (orderWithAssignedStaff.items || []).map((item: any) => ({
           ...item,
           imageUrl: item.variant?.imageUrl || item.variant?.product?.imageUrl ||
@@ -4297,6 +4615,33 @@ export class OrderService implements OnModuleInit {
 
     if (existing.status === OrderStatus.CANCELLED) {
       throw new BadRequestException("Đơn đã hủy, không thể sửa.");
+    }
+
+    if (body.draftServiceSources !== undefined) {
+      if (!Array.isArray(body.draftServiceSources) || body.draftServiceSources.length > 20 ||
+          body.draftServiceSources.some((id: any) => typeof id !== "string" || id.length > 200)) {
+        throw new BadRequestException("Nguồn tiền dịch vụ dự kiến không hợp lệ.");
+      }
+      await this.prisma.$transaction(async tx => {
+        await tx.$queryRaw`SELECT "id" FROM "Order" WHERE "id" = ${orderId} FOR UPDATE`;
+        const live = await tx.order.findUnique({ where: { id: orderId } });
+        if (!live || live.status !== OrderStatus.NEW) throw new BadRequestException("Chỉ sửa nguồn dịch vụ khi đơn còn nháp.");
+        const draft = await this.getOrderDraftFinancial(tx, orderId);
+        if (!draft || !Array.isArray(draft.services) || draft.services.length !== body.draftServiceSources.length) {
+          throw new BadRequestException("Khoản dịch vụ đã thay đổi. Tải lại đơn nháp.");
+        }
+        const ids: string[] = [...new Set<string>(body.draftServiceSources.map((id: string) => id.trim()).filter(Boolean))];
+        const sources = ids.length ? await tx.paymentSource.findMany({ where: { id: { in: ids } } }) : [];
+        if (ids.some(id => !sources.some(source => source.id === id && source.isActive &&
+          (!source.branchId || source.branchId === live.branchId) && String(source.type).toUpperCase() !== "COD"))) {
+          throw new BadRequestException("Nguồn tiền dịch vụ không đúng chi nhánh hoặc không còn hoạt động.");
+        }
+        const payload = { ...draft, services: draft.services.map((line: any, i: number) =>
+          ({ ...line, sourceId: body.draftServiceSources[i].trim() })) };
+        await tx.$executeRawUnsafe(`UPDATE "OrderDraftFinancial" SET "payload" = $2::jsonb WHERE "orderId" = $1`,
+          orderId, JSON.stringify(payload));
+      });
+      return this.getOrderById(orderId, user);
     }
 
     if (existing.payments.some(p=>String(p.transactionRef||"").startsWith("POS_PAYOS:"))) {
@@ -4436,7 +4781,7 @@ export class OrderService implements OnModuleInit {
       throw new BadRequestException("Không cập nhật được đơn hàng");
     }
 
-    return this.mapOrderResponse(updated);
+    return this.getOrderById(orderId, user);
   }
   async getAssignableStaffForOrders(user?: any) {
     if (!user) return [];
@@ -4783,6 +5128,7 @@ export class OrderService implements OnModuleInit {
   async updateOrderStatus(orderId: string, status: OrderStatus, user?: any) {
     return this.prisma.$transaction(
       async (tx) => {
+        await tx.$queryRaw`SELECT "id" FROM "Order" WHERE "id" = ${orderId} FOR UPDATE`;
         const order = await tx.order.findFirst({
           where: this.buildOrderWhereByUser(user, { id: orderId }),
           include: {
@@ -4840,10 +5186,31 @@ export class OrderService implements OnModuleInit {
           await this.restoreStockForOrder(tx, order.id, order.branchId || null);
         }
 
+        const draft = await this.getOrderDraftFinancial(tx, order.id);
+        let postedPaymentStatus: PaymentStatus | undefined;
+        if (draft) {
+          if (nextStatus === OrderStatus.CANCELLED) {
+            await this.clearOrderDraftFinancial(tx, order.id);
+          } else if (nextStatus !== OrderStatus.NEW) {
+            if (currentStatus !== OrderStatus.NEW) {
+              throw new BadRequestException("Đơn có thanh toán nháp chưa xử lý. Kiểm tra trước khi đổi trạng thái.");
+            }
+            if (nextStatus !== OrderStatus.APPROVED) {
+              throw new BadRequestException("Hãy duyệt đơn nháp trước khi xử lý hoặc gửi hàng.");
+            }
+            postedPaymentStatus = await this.postOrderDraftFinancial(tx, order, draft, user);
+          }
+        }
+
         const updated = await tx.order.update({
           where: { id: orderId },
           data: {
             status: nextStatus,
+            paymentStatus: postedPaymentStatus,
+            note: postedPaymentStatus !== undefined && typeof order.note === "string"
+              ? order.note.replace(/Dịch vụ dự kiến \+/g, "Dịch vụ đơn hàng +")
+                  .replace("Tiền hàng dự kiến thu:", "Khách đã trả:")
+              : undefined,
             fulfillmentStatus:
               nextStatus === OrderStatus.APPROVED
                 ? FulfillmentStatus.UNFULFILLED
@@ -4858,6 +5225,7 @@ export class OrderService implements OnModuleInit {
           include: {
             items: true,
             shipment: true,
+            payments: { include: { paymentSource: true } },
             customer: {
               select: {
                 id: true,
@@ -4868,7 +5236,8 @@ export class OrderService implements OnModuleInit {
           },
         });
 
-        return this.mapOrderResponse(updated);
+        const [shown] = await this.attachOrderServiceDetails([updated], tx, true);
+        return this.mapOrderResponse(shown);
       },
       {
         maxWait: 10000,
@@ -4899,6 +5268,9 @@ export class OrderService implements OnModuleInit {
       const live = await tx.order.findUnique({ where: { id: orderId }, include: { payments: true, shipment: true } });
       if (!live) throw new BadRequestException("Không tìm thấy đơn hàng");
       this.assertOrderActionPermission(user, "orders.pay", live.branchId || null);
+      if (live.status === OrderStatus.NEW && await this.getOrderDraftFinancial(tx, orderId)) {
+        throw new BadRequestException("Hãy duyệt đơn nháp trước khi xác nhận thanh toán.");
+      }
       if(live.payments.some(p=>String(p.transactionRef||"").startsWith("POS_PAYOS:"))&&paymentStatus!==live.paymentStatus)throw new BadRequestException("Không đổi trạng thái thanh toán POS payOS thủ công. Sử dụng quy trình đổi/trả hoặc hoàn tiền.");
       const intents = live.payments.filter(p => String(p.transactionRef || "").startsWith("WEB_QR:"));
       if (intents.length && ["VN_WEB", "INTL_WEB"].includes(String(live.salesChannel))) {
@@ -4945,7 +5317,8 @@ export class OrderService implements OnModuleInit {
       });
     });
 
-    return this.mapOrderResponse(updated);
+    const [shown] = await this.attachOrderServiceDetails([updated], this.prisma, true);
+    return this.mapOrderResponse(shown);
   }
   async shipOrder(
     id: string,

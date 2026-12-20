@@ -10,6 +10,12 @@ type ReconciliationStatus =
   | "NOT_FOUND"
   | "MATCHED_BY_PARTIAL_DELIVERY";
 
+type CodReference = {
+  systemCodAmount: number | null;
+  shipmentCodAmount: number | null;
+  codReferenceSource: "SHIPMENT_SNAPSHOT" | "PARTIAL_RECORD" | "ORDER_ESTIMATE" | "UNKNOWN" | "RETURN";
+};
+
 const SAVED_MARKER = "BATCH_SAVED";
 const CONFIRMED_MARKER = "USER_CONFIRMED";
 const PAID_MARKER = "COD_RECONCILIATION_PAID";
@@ -18,6 +24,95 @@ const PAID_MARKER = "COD_RECONCILIATION_PAID";
 export class GhnCodReconciliationService {
   constructor(private readonly prisma: PrismaService) {}
 
+
+  private finiteMoney(value: any): number | null {
+    if (value == null || value === "") return null;
+    const amount = Number(value);
+    return Number.isFinite(amount) && amount >= 0 ? amount : null;
+  }
+
+  // COD ban đầu bất biến, tách khỏi COD đang đồng bộ từ hãng vận chuyển.
+  // Đơn cũ không tự nhận COD hiện tại là COD lúc gửi.
+  private async resolveCodReference(order: any, shipment: any, isReturn = false): Promise<CodReference> {
+    if (isReturn) return { systemCodAmount: null, shipmentCodAmount: null, codReferenceSource: "RETURN" };
+    const shipmentCodAmount = this.finiteMoney(shipment?.codAmount);
+    const original = this.finiteMoney(shipment?.originalCodAmount);
+    const tracking = String(shipment?.trackingCode || "").trim();
+    if (original !== null && shipment?.originalCodCapturedAt && tracking &&
+        tracking.toUpperCase() === String(shipment.originalCodTrackingCode || "").trim().toUpperCase()) {
+      return { systemCodAmount: original, shipmentCodAmount, codReferenceSource: "SHIPMENT_SNAPSHOT" };
+    }
+    if (!order) return { systemCodAmount: null, shipmentCodAmount, codReferenceSource: "UNKNOWN" };
+
+    // Phiếu đầu tiên là bằng chứng gần nhất còn lại về COD trước lúc giao một phần.
+    const firstPartial = await this.prisma.partialDeliveryRecord.findFirst({
+      where: { orderId: order.id, ...(tracking ? { OR: [
+        { ghnTrackingCode: tracking }, { ghnTrackingCode: null }, { ghnTrackingCode: "" },
+      ] } : {}) },
+      orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+      select: { originalCod: true },
+    });
+    const recordedOriginal = this.finiteMoney(firstPartial?.originalCod);
+    if (recordedOriginal !== null) {
+      return { systemCodAmount: recordedOriginal, shipmentCodAmount, codReferenceSource: "PARTIAL_RECORD" };
+    }
+
+    // Số ước tính cho đơn cũ: chỉ trừ thanh toán không phải COD được ghi trước lúc tạo vận đơn.
+    // Nếu không có vận đơn, dùng các khoản đã ghi nhận của đơn và vẫn đánh dấu ước tính.
+    const finalAmount = this.finiteMoney(order.finalAmount);
+    if (finalAmount === null) return { systemCodAmount: null, shipmentCodAmount, codReferenceSource: "UNKNOWN" };
+    const cutoff = shipment?.createdAt ? new Date(shipment.createdAt).getTime() : null;
+    const payments = await this.prisma.payment.findMany({
+      where: { orderId: order.id, status: { in: ["PAID", "PARTIAL"] } },
+      include: { paymentSource: true },
+    });
+    const prepayment = payments.reduce((sum, payment) => {
+      const label = [payment.method, payment.paymentSource?.type, payment.paymentSource?.code, payment.paymentSource?.name]
+        .map(v => String(v || "").toUpperCase()).join(" ");
+      if (label.includes("COD")) return sum;
+      const paidTime = new Date(payment.paidAt || payment.createdAt).getTime();
+      if (cutoff !== null && (!Number.isFinite(paidTime) || paidTime > cutoff)) return sum;
+      return sum + (this.finiteMoney(payment.amount) ?? 0);
+    }, 0);
+    return { systemCodAmount: Math.max(0, Math.round(finalAmount - prepayment)), shipmentCodAmount, codReferenceSource: "ORDER_ESTIMATE" };
+  }
+
+  private codSnapshotData(reference: CodReference) {
+    return {
+      systemCodAmountSnapshot: reference.systemCodAmount,
+      shipmentCodAmountSnapshot: reference.shipmentCodAmount,
+      codReferenceSource: reference.codReferenceSource,
+    };
+  }
+
+  private savedCodReference(row: any): CodReference | null {
+    if (!row.codReferenceSource) return null;
+    return {
+      systemCodAmount: this.finiteMoney(row.systemCodAmountSnapshot),
+      shipmentCodAmount: this.finiteMoney(row.shipmentCodAmountSnapshot),
+      codReferenceSource: row.codReferenceSource,
+    };
+  }
+
+  // Phiếu giao 1 phần chỉ khớp khi COD thực tế = COD phiếu và COD vận đơn (nếu có).
+  // Một lần sửa COD không có phiếu giải trình không được coi là khớp tự động.
+  private codComparisonIssues(reference: CodReference, actual: number, partial: any): string[] {
+    if (reference.codReferenceSource === "RETURN") return actual === 0 ? [] : ["COD_MISMATCH"];
+    const original = reference.systemCodAmount;
+    const current = reference.shipmentCodAmount;
+    const adjusted = this.finiteMoney(partial?.adjustedCod);
+    const changed = original !== null && current !== null && original !== current;
+    if (original === null) return ["UNKNOWN_ORIGINAL_COD"];
+    if (actual === original && !changed && (current === null || current === actual)) return [];
+    if (adjusted !== null && actual === adjusted && (current === null || actual === current)) {
+      return ["MATCHED_BY_PARTIAL_DELIVERY"];
+    }
+    return ["COD_MISMATCH"];
+  }
+
+  private canAssumeZeroCod(reference: CodReference) {
+    return reference.systemCodAmount === 0 && reference.shipmentCodAmount === 0;
+  }
 
   async listHistory(query: any = {}) {
     const page = Math.max(1, Number(query?.page || 1));
@@ -198,7 +293,7 @@ export class GhnCodReconciliationService {
     const orderByCode = new Map(orders.map((order) => [order.orderCode, order]));
     const shipmentById = new Map<string, any>(shipments.map((shipment): [string, any] => [String(shipment.id), shipment]));
     const shipmentByOrderId = new Map<string, any>(shipments.map((shipment): [string, any] => [String(shipment.orderId), shipment]));
-    const systemCodByShipment = new Map<string, number>(shipments.map((shipment): [string, number] => [String(shipment.id), Number(shipment.codAmount || 0)]));
+    const referenceCache = new Map<string, Promise<CodReference>>();
     const recordedNonCodByOrder = new Map<string, number>();
     for (const payment of payments) {
       if (!["PAID", "PARTIAL"].includes(String(payment.status || "").toUpperCase())) continue;
@@ -211,18 +306,25 @@ export class GhnCodReconciliationService {
 
     return {
       batch: this.buildHistoryBatchSummary(batch, rows),
-      rows: rows.map((row: any) => {
+      rows: await Promise.all(rows.map(async (row: any) => {
         const order = orderById.get(String(row.orderId || ""))
           || orderByCode.get(String(row.orderCode || "").trim())
           || orderByCode.get(String(row.customerOrderCode || "").trim());
         const shipment = shipmentById.get(String(row.shipmentId || ""))
           || (order ? shipmentByOrderId.get(order.id) : undefined);
+        const key = String(shipment?.id || order?.id || row.id) + (/_PR$/i.test(row.ghnCode || "") ? "_PR" : "");
+        const savedReference = this.savedCodReference(row);
+        if (!savedReference && !referenceCache.has(key)) {
+          referenceCache.set(key, this.resolveCodReference(order, shipment, /_PR$/i.test(row.ghnCode || "")));
+        }
+        const reference = savedReference || await referenceCache.get(key)!;
         const orderTotal = order ? Number(order.finalAmount || 0) : null;
         const recordedPrepayment = order ? (recordedNonCodByOrder.get(order.id) || 0) : null;
         return {
-          ...this.mapHistoryRow(row, systemCodByShipment),
+          ...this.mapHistoryRow(row),
           orderId: order?.id || row.orderId || null,
-          systemCodAmount: shipment ? Number(shipment.codAmount || 0) : null,
+          ...reference,
+          legacyCodReference: !savedReference,
           systemShippingFee: shipment ? Number(shipment.shippingFee || 0) : null,
           customerShippingFee: order ? Number(order.shippingFee || 0) : null,
           orderTotal,
@@ -231,7 +333,7 @@ export class GhnCodReconciliationService {
           outstandingAmount: orderTotal !== null && recordedPrepayment !== null
             ? Math.max(0, orderTotal - recordedPrepayment) : null,
         };
-      }),
+      })),
     };
   }
 
@@ -282,7 +384,7 @@ export class GhnCodReconciliationService {
     };
   }
 
-  private mapHistoryRow(row: any, systemCodByShipment: Map<string, number> = new Map()) {
+  private mapHistoryRow(row: any) {
     return {
       id: row.id,
       batchId: row.batchId || null,
@@ -293,7 +395,6 @@ export class GhnCodReconciliationService {
       customerOrderCode: row.customerOrderCode || null,
       ghnStatus: row.ghnStatus || null,
       codAmount: Number(row.codAmount || 0),
-      systemCodAmount: row.shipmentId && systemCodByShipment.has(row.shipmentId) ? systemCodByShipment.get(row.shipmentId) : null,
       serviceFee: Number(row.serviceFee || 0),
       totalReconcileAmount: Number(row.totalReconcileAmount || 0),
       reconciliationStatus: row.reconciliationStatus || null,
@@ -347,6 +448,7 @@ export class GhnCodReconciliationService {
       MATCHED_BY_PARTIAL_DELIVERY: "Khớp qua giao 1 phần",
       PARTIAL_RETURN_NOT_RECEIVED: "Chưa nhập kho hoàn",
       COD_MISMATCH: "Lệch COD",
+      UNKNOWN_ORIGINAL_COD: "Chưa xác định COD gốc",
       MISSING_PARTNER_COD: "Chưa có COD đối tác",
       FEE_MISMATCH: "Lệch phí",
       MISMATCH: "Lệch đối soát",
@@ -506,33 +608,27 @@ export class GhnCodReconciliationService {
             })
           : null;
 
-        const systemCodAmount = Number((shipment as any)?.codAmount || 0);
+        const reference = await this.resolveCodReference(shipment?.order, shipment, isPartialReturn);
         const systemShippingFee = Number((shipment as any)?.shippingFee || 0);
 
-        const adjustedCod = Number(partialRecord?.adjustedCod || 0);
-        const originalCod = Number(partialRecord?.originalCod || 0);
+        const adjustedCod = this.finiteMoney(partialRecord?.adjustedCod);
+        const originalCod = this.finiteMoney(partialRecord?.originalCod);
 
-        const partialAmountMatched =
-          Boolean(partialRecord) &&
-          adjustedCod > 0 &&
-          row.codAmount === adjustedCod;
+        const applicablePartial = partialRecord &&
+          (!partialRecord.ghnTrackingCode || String(partialRecord.ghnTrackingCode).toUpperCase() === baseGhnCode.toUpperCase())
+          ? partialRecord : null;
+        const codIssues = row.partnerCodPresent
+          ? this.codComparisonIssues(reference, row.codAmount, applicablePartial)
+          : [];
+        const partialAmountMatched = codIssues.includes("MATCHED_BY_PARTIAL_DELIVERY");
 
-        if (!row.partnerCodPresent) {
+        if (!row.partnerCodPresent && !this.canAssumeZeroCod(reference)) {
           issueTypes.push("MISSING_PARTNER_COD");
         }
         if (shipment?.order) {
-          if (row.partnerCodPresent && row.codAmount !== systemCodAmount) {
-            if (hasPrInFile || isPartialReturn) {
-              if (!partialRecord) {
-                issueTypes.push("MISSING_PARTIAL_DELIVERY_RECORD");
-              } else if (partialAmountMatched) {
-                issueTypes.push("MATCHED_BY_PARTIAL_DELIVERY");
-              } else {
-                issueTypes.push("PARTIAL_DELIVERY_AMOUNT_MISMATCH");
-              }
-            } else {
-              issueTypes.push("COD_MISMATCH");
-            }
+          issueTypes.push(...codIssues);
+          if (!isPartialReturn && hasPrInFile && !partialRecord) {
+            issueTypes.push("MISSING_PARTIAL_DELIVERY_RECORD");
           }
 
           if (
@@ -548,7 +644,7 @@ export class GhnCodReconciliationService {
         const returnReceived = Boolean(returnReceivedAt);
 
         if (
-          (hasPrInFile || isPartialReturn) &&
+          (hasPrInFile || isPartialReturn || partialAmountMatched) &&
           partialRecord &&
           !returnReceived
         ) {
@@ -574,7 +670,8 @@ export class GhnCodReconciliationService {
             sourceType: "EXCEL",
             actionStatus: "DRAFT",
             partialDeliveryRecordId: partialRecord?.id || null,
-            partialDeliveryAdjustedCod: adjustedCod || null,
+            partialDeliveryAdjustedCod: adjustedCod,
+            ...this.codSnapshotData(reference),
             partialReturnReceived: partialRecord ? returnReceived : null,
           },
         });
@@ -601,7 +698,8 @@ export class GhnCodReconciliationService {
           internalOrderId: shipment?.order?.id || null,
           systemOrderCode: shipment?.order?.orderCode || null,
           systemOrderStatus: shipment?.order?.status || null,
-          systemCodAmount,
+          orderTotal: this.finiteMoney(shipment?.order?.finalAmount),
+          ...reference,
           systemShippingFee,
           hasPrInFile,
           partialDeliveryRecordId: partialRecord?.id || null,
@@ -829,7 +927,7 @@ export class GhnCodReconciliationService {
               .catch(() => null)
           : null;
 
-        const systemCodAmount = Number((shipment as any)?.codAmount || 0);
+        const reference = await this.resolveCodReference(finalOrder, shipment, isPartialReturn);
         const systemShippingFee = Number((shipment as any)?.shippingFee || 0);
         const entered = manualAmountByCode.get(code.toUpperCase());
         const codAmount = entered?.cod ?? 0;
@@ -838,20 +936,19 @@ export class GhnCodReconciliationService {
         // Đơn không thu hộ (COD hệ thống = 0): 0 là giá trị hợp lệ,
         // không cần nhập lại COD đối tác chỉ để xác nhận giao dịch trả trước.
         // Riêng COD hệ thống > 0 vẫn bắt buộc có số đối tác thực tế.
-        if (!entered && systemCodAmount > 0) {
+        if (!entered && !this.canAssumeZeroCod(reference)) {
           issueTypes.push("MISSING_PARTNER_COD");
-        } else if (entered && finalOrder && codAmount !== systemCodAmount) {
-          if (partialRecord && Number(partialRecord.adjustedCod || 0) === codAmount) {
-            issueTypes.push("MATCHED_BY_PARTIAL_DELIVERY");
-          } else {
-            issueTypes.push("COD_MISMATCH");
-          }
+        } else if (entered && finalOrder) {
+          const applicablePartial = partialRecord && (!partialRecord.ghnTrackingCode ||
+            !shipment?.trackingCode || String(partialRecord.ghnTrackingCode).toUpperCase() === String(shipment.trackingCode).replace(/_PR$/i, "").toUpperCase())
+            ? partialRecord : null;
+          issueTypes.push(...this.codComparisonIssues(reference, codAmount, applicablePartial));
         }
         if (entered?.fee !== null && entered?.fee !== undefined && entered.fee !== systemShippingFee) {
           issueTypes.push("FEE_MISMATCH");
         }
-        const adjustedCod = Number(partialRecord?.adjustedCod || 0);
-        const originalCod = Number(partialRecord?.originalCod || 0);
+        const adjustedCod = this.finiteMoney(partialRecord?.adjustedCod);
+        const originalCod = this.finiteMoney(partialRecord?.originalCod);
         const returnReceivedAt = partialRecord?.returnReceivedAt || null;
         const returnReceived = Boolean(returnReceivedAt);
 
@@ -883,7 +980,8 @@ export class GhnCodReconciliationService {
             sourceType: "MANUAL_INPUT",
             actionStatus: "DRAFT",
             partialDeliveryRecordId: partialRecord?.id || null,
-            partialDeliveryAdjustedCod: adjustedCod || null,
+            partialDeliveryAdjustedCod: adjustedCod,
+            ...this.codSnapshotData(reference),
             partialReturnReceived: partialRecord ? returnReceived : null,
           },
         });
@@ -912,6 +1010,7 @@ export class GhnCodReconciliationService {
           systemOrderCode: finalOrder?.orderCode || null,
           internalOrderId: finalOrder?.id || null,
           systemOrderStatus: finalOrder?.status || null,
+          orderTotal: this.finiteMoney(finalOrder?.finalAmount),
           storeName:
             (finalOrder as any)?.branch?.name ||
             (finalOrder as any)?.branchName ||
@@ -925,13 +1024,13 @@ export class GhnCodReconciliationService {
           codAmount,
           serviceFee,
           totalReconcileAmount,
-          systemCodAmount,
+          ...reference,
           systemShippingFee,
           hasPrInFile: false,
           partialDeliveryRecordId: partialRecord?.id || null,
           partialDeliveryAdjustedCod: adjustedCod,
           partialDeliveryOriginalCod: originalCod,
-          partialDeliveryMatched: Boolean(partialRecord),
+          partialDeliveryMatched: issueTypes.includes("MATCHED_BY_PARTIAL_DELIVERY"),
           partialReturnReceived: partialRecord ? returnReceived : null,
           partialReturnReceivedAt: returnReceivedAt,
           issueTypes,
@@ -1035,23 +1134,23 @@ export class GhnCodReconciliationService {
     const shipment = row.shipmentId
       ? await this.prisma.shipment.findUnique({ where: { id: row.shipmentId } })
       : null;
-    const systemCodAmount = shipment ? Number(shipment.codAmount || 0) : null;
+    const order = row.orderId
+      ? await this.prisma.order.findUnique({ where: { id: row.orderId } })
+      : shipment ? await this.prisma.order.findUnique({ where: { id: shipment.orderId } }) : null;
+    const reference = this.savedCodReference(row) || await this.resolveCodReference(order, shipment, /_PR$/i.test(row.ghnCode || ""));
     const issues = this.rowIssues(row).filter((issue) =>
-      !["MISSING_PARTNER_COD", "COD_MISMATCH", "MATCHED_BY_PARTIAL_DELIVERY", "PARTIAL_DELIVERY_AMOUNT_MISMATCH"].includes(issue),
+      !["MISSING_PARTNER_COD", "COD_MISMATCH", "MATCHED_BY_PARTIAL_DELIVERY", "PARTIAL_DELIVERY_AMOUNT_MISMATCH", "UNKNOWN_ORIGINAL_COD"].includes(issue),
     );
-    if (systemCodAmount !== null && codAmount !== systemCodAmount) {
-      if (row.partialDeliveryAdjustedCod != null && Number(row.partialDeliveryAdjustedCod) === codAmount) {
-        issues.push("MATCHED_BY_PARTIAL_DELIVERY");
-      } else {
-        issues.push("COD_MISMATCH");
-      }
+    if (!issues.includes("NOT_FOUND_INTERNAL_ORDER")) {
+      issues.push(...this.codComparisonIssues(reference, codAmount,
+        row.partialDeliveryRecordId ? { adjustedCod: row.partialDeliveryAdjustedCod } : null));
     }
     const reconciliationStatus = this.getReconciliationStatus(issues);
     const serviceFee = Number(row.serviceFee || 0);
     const totalReconcileAmount = codAmount - serviceFee;
     const updated = await this.prisma.ghnCodReconciliationRow.update({
       where: { id: rowId },
-      data: { codAmount, totalReconcileAmount, reconciliationStatus, issues,
+      data: { codAmount, totalReconcileAmount, reconciliationStatus, issues, ...this.codSnapshotData(reference),
         actionNote: `COD đối tác HVC nhập tay: ${codAmount}đ${body?.note ? ` - ${String(body.note).slice(0, 300)}` : ""}` },
     });
     if (row.shipmentId) {
@@ -1063,7 +1162,7 @@ export class GhnCodReconciliationService {
     }
     await this.recalculateBatchTotals(row.batchId);
     return { ok: true, rowId, codAmount, serviceFee, totalReconcileAmount,
-      reconciliationStatus, issueTypes: issues, systemCodAmount };
+      reconciliationStatus, issueTypes: issues, ...reference, legacyCodReference: false };
   }
 
   async saveBatch(batchId: string, body: any = {}) {
@@ -1111,6 +1210,19 @@ export class GhnCodReconciliationService {
     };
   }
 
+  private async assertActualCodPresent(rows: any[]) {
+    for (const row of rows.filter(r => this.rowIssues(r).includes("MISSING_PARTNER_COD"))) {
+      let reference = this.savedCodReference(row);
+      if (!reference && row.shipmentId) {
+        const shipment = await this.prisma.shipment.findUnique({ where: { id: row.shipmentId }, include: { order: true } });
+        reference = await this.resolveCodReference(shipment?.order, shipment, /_PR$/i.test(row.ghnCode || ""));
+      }
+      if (!reference || !this.canAssumeZeroCod(reference)) {
+        throw new BadRequestException("Có đơn chưa nhập COD GHN thực tế. Nhập số thực (kể cả 0đ) trước khi xác nhận.");
+      }
+    }
+  }
+
   async confirmBatch(batchId: string, body: any = {}) {
     const rowIds = this.normalizeIdList(body?.rowIds);
     const rows = await this.findReconciliationRows(batchId, rowIds, body?.scope);
@@ -1119,18 +1231,7 @@ export class GhnCodReconciliationService {
       throw new BadRequestException("Không có dòng đối soát để xác nhận.");
     }
 
-    // Phiên cũ có thể còn gắn cờ thiếu COD dù vận đơn thực tế không thu hộ.
-    const unresolvedCodRows = rows.filter((row: any) => this.rowIssues(row).includes("MISSING_PARTNER_COD"));
-    if (unresolvedCodRows.length) {
-      const shipmentIds: string[] = Array.from(new Set<string>(unresolvedCodRows.map((row: any) => String(row.shipmentId || "")).filter(Boolean)));
-      const shipments = shipmentIds.length
-        ? await this.prisma.shipment.findMany({ where: { id: { in: shipmentIds } }, select: { id: true, codAmount: true } })
-        : [];
-      const amounts = new Map(shipments.map((item) => [item.id, Number(item.codAmount || 0)]));
-      if (unresolvedCodRows.some((row: any) => !row.shipmentId || !amounts.has(row.shipmentId) || Number(amounts.get(row.shipmentId)) !== 0)) {
-        throw new BadRequestException("Có đơn chưa nhập COD GHN thực tế. Không thể xác nhận bằng số COD mặc định.");
-      }
-    }
+    await this.assertActualCodPresent(rows);
 
     // Phiên nhập tay có thể lưu mã đơn mà thiếu orderId/shipmentId.
     // Định danh lại theo mã đơn CHÍNH XÁC trước khi chốt, không tạo vận đơn giả.
@@ -1241,6 +1342,7 @@ export class GhnCodReconciliationService {
     if (!rows.length) {
       throw new BadRequestException("Không có dòng đối soát để thanh toán.");
     }
+    await this.assertActualCodPresent(rows);
 
     const now = new Date();
     const actorId = this.getActorId(body);

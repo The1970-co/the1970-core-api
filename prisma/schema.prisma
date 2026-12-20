@@ -266,6 +266,7 @@ model Order {
   returnPartialDeliveries PartialDeliveryRecord[] @relation("PartialDeliveryReturnOrder")
   payments                Payment[]
   shipment                Shipment?
+  draftFinancial          OrderDraftFinancial?
   omniConversationId      String?
   omniConversation        OmniConversation?       @relation(fields: [omniConversationId], references: [id], onDelete: SetNull)
   quickOrderRequestId     String?                 @unique
@@ -342,6 +343,9 @@ model Shipment {
   trackingCode             String?
   shippingStatus           String                  @default("NOT_CREATED")
   codAmount                Decimal?                @db.Decimal(14, 2)
+  originalCodAmount        Decimal?                @db.Decimal(14, 2)
+  originalCodCapturedAt    DateTime?
+  originalCodTrackingCode  String?
   shippingFee              Decimal?                @db.Decimal(14, 2)
   note                     String?
   metadata                 Json?
@@ -1128,6 +1132,9 @@ model GhnCodReconciliationRow {
   customerOrderCode          String?
   ghnStatus                  String?
   codAmount                  Int      @default(0)
+  systemCodAmountSnapshot    Decimal? @db.Decimal(14, 2)
+  shipmentCodAmountSnapshot  Decimal? @db.Decimal(14, 2)
+  codReferenceSource         String?
   serviceFee                 Int      @default(0)
   totalReconcileAmount       Int      @default(0)
   reconciliationStatus       String
@@ -4313,4 +4320,29 @@ model InspirationSyncState {
   cursor      String?
   completed   Boolean @default(false)
   lastSync    DateTime?
+}
+
+// Settings already stored by the Operations API; adopted by migration without replacing data.
+model AdminAppearance {
+  id      Int  @id
+  config  Json
+  version Int
+}
+
+// Draft-only payload. It is deliberately separate from Payment and CashVoucher.
+model OrderDraftFinancial {
+  orderId   String   @id
+  payload   Json
+  createdAt DateTime @default(now()) @db.Timestamp(6)
+  order     Order    @relation(fields: [orderId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+}
+
+// Keep allowed nullable in SQL; legacy raw reads distinguish NULL from an empty list.
+model PosPayosBranchDefault {
+  branchId      String   @id
+  accountId     String
+  bin           String
+  accountNumber String
+  revision      Int      @default(1)
+  allowed       String[]
 }
