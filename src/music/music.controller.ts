@@ -15,6 +15,10 @@ export class MusicController {
   @Post('playlists') createPlaylist(@Req() r:any,@Body() b:any){return this.service.savePlaylist(r.user,b);}
   @Patch('playlists/:id') editPlaylist(@Req() r:any,@Param('id') id:string,@Body() b:any){return this.service.savePlaylist(r.user,b,id);}
   @Delete('playlists/:id') deletePlaylist(@Req() r:any,@Param('id') id:string){return this.service.deletePlaylist(r.user,id);}
+  @Post('devices/heartbeat') deviceHeartbeat(@Req() r:any,@Body() b:any){return this.service.deviceHeartbeat(r.user,b);}
+  @Get('devices') devices(@Req() r:any){return this.service.devices(r.user);}
+  @Patch('devices/:id') renameDevice(@Req() r:any,@Param('id') id:string,@Body() b:any){return this.service.renameDevice(r.user,id,b);}
+  @Post('stores/:id/device') chooseDevice(@Req() r:any,@Param('id') id:string,@Body() b:any){return this.service.chooseDevice(r.user,id,b);}
   @Patch('stores/:id') configure(@Req() r:any,@Param('id') id:string,@Body() b:any){return this.service.configure(r.user,id,b);}
   @Post('stores/:id/pair') pair(@Req() r:any,@Param('id') id:string,@Body() b:any){return this.service.pair(r.user,id,b);}
   @Post('stores/:id/unpair') unpair(@Req() r:any,@Param('id') id:string){return this.service.unpair(r.user,id);}

@@ -607,6 +607,7 @@ model StaffBranchPermission {
 
 model Branch {
   musicStore MusicStore?
+  musicDevices MusicDevice[]
   id                 String              @id
   name               String
   address            String?
@@ -4399,6 +4400,8 @@ model MusicStore {
   enabled             Boolean  @default(false)
   deviceHash          String?
   deviceName          String?
+  selectedDeviceId    String? @unique
+  selectedDevice      MusicDevice? @relation(fields: [selectedDeviceId], references: [id], onDelete: SetNull)
   leaseId             String?
   leaseUntil          DateTime?
   heartbeatAt         DateTime?
@@ -4420,4 +4423,27 @@ model MusicStore {
   updatedAt           DateTime @updatedAt
 
   @@index([enabled])
+}
+
+// One browser profile, independent of which authorized member of staff signs in.
+model MusicDevice {
+  id           String   @id @default(cuid())
+  secretHash   String   @unique
+  branchId     String
+  branch       Branch   @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  staffId      String
+  staffName    String
+  staffCode    String
+  staffRole    String
+  sessionId    String
+  browser      String
+  platform     String
+  label        String
+  lastSeenAt   DateTime @default(now())
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+  selectedBy   MusicStore?
+
+  @@index([branchId, lastSeenAt])
+  @@index([sessionId])
 }

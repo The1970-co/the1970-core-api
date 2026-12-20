@@ -5,6 +5,10 @@ import { MusicStorage } from './music.storage';
 import { actualStatus, LEASE_MS, MusicRule, nextIndex, selectRule, validTime } from './music.logic';
 
 const MAX_BYTES=1024*1024*1024;
+const DEVICE_ONLINE_MS=65_000;
+const deviceKeyPattern=/^[a-f0-9]{64}$/;
+const resetDevice={selectedDeviceId:null,deviceHash:null,deviceName:null,leaseId:null,heartbeatAt:null,actualStatus:'OFFLINE',actualRevision:-1,actualTrackId:null,actualPosition:0,lastError:null,revision:{increment:1}} as const;
+const sessionIsLive=(session:any,staffId:string,now:Date)=>Boolean(session&&session.staffId===staffId&&!session.revokedAt&&session.expiresAt>now&&session.staff?.isActive&&session.sessionVersion===session.staff.sessionVersion);
 const MAX_DURATION=24*60*60;
 const MIME:Record<string,string>= {mp3:'audio/mpeg',m4a:'audio/mp4',mp4:'video/mp4',webm:'audio/webm',ogg:'audio/ogg',opus:'audio/ogg',wav:'audio/wav',flac:'audio/flac',aac:'audio/aac'};
 const clean=(v:unknown,max=200)=>typeof v==='string'?v.trim().slice(0,max):'';
@@ -42,7 +46,7 @@ export class MusicService {
       const s=b.musicStore;
       const status=s?actualStatus(s):'DISABLED';
       const actualTrack=s?.actualTrackId?tm.get(s.actualTrackId)||null:null;
-      return {branchId:b.id,branchName:b.name,enabled:!!s?.enabled,paired:!!s?.deviceHash,deviceName:s?.deviceName||null,
+      return {branchId:b.id,branchName:b.name,enabled:!!s?.enabled,paired:!!s?.deviceHash,deviceName:s?.deviceName||null,selectedDeviceId:s?.selectedDeviceId||null,
         status,playlistId:s?.effectivePlaylistId||s?.manualPlaylistId||null,playlistName:pm.get(s?.effectivePlaylistId||s?.manualPlaylistId||'')||null,
         track:actualTrack,position:s?.actualPosition||0,volume:s?.volume??55,mode:s?.mode||'MANUAL',manualPlaylistId:s?.manualPlaylistId||null,
         desiredPlaying:!!s?.desiredPlaying,manualPlaying:s?.manualPlaying??true,schedule:s?.schedule||[],heartbeatAt:s?.heartbeatAt||null,lastError:s?.lastError||null,revision:s?.revision||0};
@@ -166,16 +170,83 @@ export class MusicService {
     await this.db.musicStore.update({where:{branchId:id},data});
     return {ok:true};
   }
+
+  // Authenticated desktop registration; identity and branch come exclusively
+  // from JwtGuard, never from caller-supplied staff/branch fields.
+  async deviceHeartbeat(u:any,b:any){
+    const id=clean(u?.activeBranchId,200),staffId=clean(u?.id||u?.sub,200),sessionId=clean(u?.sessionId,200);
+    const key=clean(b?.deviceKey,64);
+    if(!staffId||!sessionId||!deviceKeyPattern.test(key))throw new BadRequestException('Thiết bị đăng nhập không hợp lệ.');
+    if(!id)return {deviceId:null,branchId:null,selected:false,enabled:false,legacy:false};
+    this.authorizeBranch(u,id,true);await this.branch(id);
+    const hash=digest(key),now=new Date(),browser=clean(b?.browser,50)||'Trình duyệt',platform=clean(b?.platform,50)||'Máy tính';
+    const identity={branchId:id,staffId,sessionId,staffName:clean(u?.name,200)||staffId,staffCode:clean(u?.code,100),staffRole:admin(u)?'admin':clean(u?.role,100),browser,platform,lastSeenAt:now};
+    for(let attempt=0;attempt<3;attempt++){
+      try{
+        return await this.db.$transaction(async tx=>{
+          const d=await tx.musicDevice.upsert({where:{secretHash:hash},create:{secretHash:hash,label:browser+' · '+platform+' · '+hash.slice(0,6).toUpperCase(),...identity},update:identity});
+          // If a browser is moved to a different branch, revoke its old
+          // authorization. Retain leaseUntil so the old player stops first.
+          await tx.musicStore.updateMany({where:{selectedDeviceId:d.id,branchId:{not:id}},data:resetDevice});
+          const store=await tx.musicStore.findUnique({where:{branchId:id},select:{selectedDeviceId:true,deviceHash:true,enabled:true}});
+          const selected=store?.selectedDeviceId===d.id&&store?.deviceHash===hash;
+          return {deviceId:d.id,branchId:id,label:d.label,machineCode:hash.slice(0,6).toUpperCase(),selected,enabled:!!store?.enabled,legacy:!!store?.deviceHash&&!store.selectedDeviceId};
+        },{isolationLevel:'Serializable'});
+      }catch(e:any){if((e?.code==='P2034'||e?.code==='P2002')&&attempt<2)continue;throw e;}
+    }
+    throw new ConflictException('Đang cập nhật thiết bị.');
+  }
+  async devices(u:any){
+    this.requireAdmin(u);
+    const now=new Date();
+    const rows=await this.db.musicDevice.findMany({where:{branch:{isActive:true}},orderBy:[{lastSeenAt:'desc'},{id:'asc'}],select:{id:true,secretHash:true,branchId:true,staffId:true,staffName:true,staffCode:true,staffRole:true,sessionId:true,browser:true,platform:true,label:true,lastSeenAt:true,createdAt:true,selectedBy:{select:{branchId:true,enabled:true}}}});
+    const sessions=await this.db.staffSession.findMany({where:{id:{in:[...new Set(rows.map(d=>d.sessionId))]}},select:{id:true,staffId:true,revokedAt:true,expiresAt:true,sessionVersion:true,staff:{select:{isActive:true,sessionVersion:true}}}});
+    const bySession=new Map(sessions.map(s=>[s.id,s]));
+    return rows.map(({sessionId,selectedBy,secretHash,...d})=>({...d,machineCode:secretHash.slice(0,6).toUpperCase(),selected:selectedBy?.branchId===d.branchId,online:now.getTime()-d.lastSeenAt.getTime()<=DEVICE_ONLINE_MS&&sessionIsLive(bySession.get(sessionId),d.staffId,now)}));
+  }
+  async chooseDevice(u:any,id:string,b:any){
+    this.requireAdmin(u);const deviceId=clean(b?.deviceId,200);
+    if(!deviceId)throw new BadRequestException('Chọn một máy tính.');
+    await this.store(id);
+    try{
+      return await this.db.$transaction(async tx=>{
+        const d=await tx.musicDevice.findUnique({where:{id:deviceId}});
+        if(!d||d.branchId!==id)throw new BadRequestException('Máy tính không thuộc chi nhánh này.');
+        const now=new Date();
+        const session=await tx.staffSession.findUnique({where:{id:d.sessionId},select:{staffId:true,revokedAt:true,expiresAt:true,sessionVersion:true,staff:{select:{isActive:true,sessionVersion:true}}}});
+        if(now.getTime()-d.lastSeenAt.getTime()>DEVICE_ONLINE_MS||!sessionIsLive(session,d.staffId,now))throw new ConflictException('Máy không còn online. Đợi máy đăng nhập rồi chọn lại.');
+        const current=await tx.musicStore.findUniqueOrThrow({where:{branchId:id}});
+        if(current.selectedDeviceId===d.id&&current.deviceHash===d.secretHash)return {ok:true,enabled:current.enabled};
+        // One device cannot be selected for two branches; and a branch holds
+        // only one authorized digest. The old lease expires before new audio.
+        await tx.musicStore.updateMany({where:{selectedDeviceId:d.id,branchId:{not:id}},data:resetDevice});
+        await tx.musicStore.update({where:{branchId:id},data:{...resetDevice,selectedDeviceId:d.id,deviceHash:d.secretHash,deviceName:d.label}});
+        return {ok:true,enabled:current.enabled};
+      },{isolationLevel:'Serializable'});
+    }catch(e:any){if(e?.code==='P2034'||e?.code==='P2002')throw new ConflictException('Trạng thái thiết bị vừa thay đổi, làm mới rồi thử lại.');throw e;}
+  }
+  async renameDevice(u:any,id:string,b:any){
+    this.requireAdmin(u);const label=clean(b?.label,100);
+    if(!label)throw new BadRequestException('Nhập tên máy tính.');
+    await this.db.$transaction(async tx=>{
+      const d=await tx.musicDevice.findUnique({where:{id}});
+      if(!d)throw new NotFoundException('Không tìm thấy máy tính.');
+      await tx.musicDevice.update({where:{id},data:{label}});
+      await tx.musicStore.updateMany({where:{selectedDeviceId:id},data:{deviceName:label}});
+    });
+    return {ok:true};
+  }
   async pair(u:any,id:string,b:any){
     this.requireAdmin(u);await this.store(id);
     const key=randomBytes(32).toString('hex');
-    await this.db.musicStore.update({where:{branchId:id},data:{enabled:true,deviceName:clean(b?.deviceName,100)||'Máy phát cửa hàng',deviceHash:digest(key),leaseId:null,heartbeatAt:null,actualStatus:'OFFLINE',revision:{increment:1}}});
+    const paired=await this.db.musicStore.updateMany({where:{branchId:id,selectedDeviceId:null},data:{...resetDevice,enabled:true,deviceName:clean(b?.deviceName,100)||'Máy phát cửa hàng',deviceHash:digest(key)}});
+    if(!paired.count)throw new ConflictException('Chi nhánh đang dùng máy được chọn từ xa. Hủy quyền máy hiện tại trước.');
     // Retain previous leaseUntil so a revoked machine has time to stop.
     return {deviceKey:key,branchId:id};
   }
   async unpair(u:any,id:string){
     this.requireAdmin(u);await this.store(id);
-    await this.db.musicStore.update({where:{branchId:id},data:{deviceHash:null,deviceName:null,leaseId:null,heartbeatAt:null,actualStatus:'OFFLINE',revision:{increment:1}}});
+    await this.db.musicStore.update({where:{branchId:id},data:resetDevice});
     return {ok:true};
   }
   async command(u:any,id:string,b:any){
@@ -210,8 +281,14 @@ export class MusicService {
     if(!/^[a-f0-9]{64}$/.test(key)||! /^[a-f0-9-]{36}$/.test(leaseId))throw new ForbiddenException('Thiết bị chưa được ghép.');
     await this.branch(id);
     const s=await this.db.musicStore.findUnique({where:{branchId:id}});
-    if(!s||!s.enabled||s.deviceHash!==digest(key))throw new ForbiddenException('Máy phát chưa được cấp quyền hoặc đã bị tắt.');
-    return {s,leaseId,hash:digest(key)};
+    const hash=digest(key);
+    if(!s||!s.enabled||s.deviceHash!==hash)throw new ForbiddenException('Máy phát chưa được cấp quyền hoặc đã bị tắt.');
+    if(s.selectedDeviceId){
+      const d=await this.db.musicDevice.findUnique({where:{id:s.selectedDeviceId}});
+      if(!d||d.secretHash!==hash||d.branchId!==id||u?.activeBranchId!==id||d.staffId!==String(u?.id||u?.sub||'')||d.sessionId!==String(u?.sessionId||''))
+        throw new ForbiddenException('Máy hoặc tài khoản hiện tại chưa được cấp quyền phát.');
+    }
+    return {s,leaseId,hash};
   }
   async tick(u:any,id:string,b:any){
     const {s,leaseId,hash}=await this.verifyDevice(u,id,b);
@@ -249,6 +326,7 @@ export class MusicService {
       url:shouldLoad?await this.storage.play(track.objectKey,track.duration):null,leaseMs:LEASE_MS};
   }
   async local(u:any,id:string,b:any){
+    this.requireAdmin(u);
     const {s,leaseId,hash}=await this.verifyDevice(u,id,b);
     if(s.leaseId!==leaseId||!s.leaseUntil||s.leaseUntil<=new Date())throw new ForbiddenException('Tab này không giữ quyền phát.');
     const data:any={revision:{increment:1}};
