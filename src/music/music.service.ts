@@ -63,10 +63,14 @@ export class MusicService {
     const sizeBytes=integer(b?.sizeBytes,1,MAX_BYTES);
     const duration=finite(b?.duration??0,0,7200);
     const sha256=clean(b?.sha256,64).toLowerCase();
-    if(!title||!contentType||!license||b?.rightsConfirmed!==true||! /^[a-f0-9]{64}$/.test(sha256))throw new BadRequestException('Thiếu tên, định dạng, SHA-256 hoặc xác nhận quyền sử dụng.');
+    const source=b?.source==='COLLECTION'?'COLLECTION':'OWN';
+    if(!title||!contentType||! /^[a-f0-9]{64}$/.test(sha256))throw new BadRequestException('Thiếu tên, định dạng hoặc SHA-256.');
+    // Own uploads do not require an attestation or license string. Store absent metadata
+    // as an empty string (existing non-null Prisma field), never as a verified license.
+    // Keep the curated Collection's provenance requirements unchanged.
+    if(source==='COLLECTION'&&(!license||b?.rightsConfirmed!==true))throw new BadRequestException('Thiếu thông tin nguồn của 1970 Collection.');
     let sourceUrl=clean(b?.sourceUrl,1000)||null;
     if(sourceUrl){try{const p=new URL(sourceUrl);if(p.protocol!=='https:'&&p.protocol!=='http:')throw new Error();}catch{throw new BadRequestException('URL nguồn không hợp lệ.');}}
-    const source=b?.source==='COLLECTION'?'COLLECTION':'OWN';
     const existing=await this.db.musicTrack.findUnique({where:{sha256}});
     if(existing){
       if(existing.status==='PENDING'){
