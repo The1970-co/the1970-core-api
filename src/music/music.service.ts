@@ -6,6 +6,9 @@ import { actualStatus, LEASE_MS, MusicRule, nextIndex, selectRule, validTime } f
 
 const MAX_BYTES=1024*1024*1024;
 const DEVICE_ONLINE_MS=65_000;
+const OWN_PLAYLIST='system:own';
+const SINGLE_PREFIX='system:track:';
+const isSystem=(id:string)=>id.startsWith('system:');
 const deviceKeyPattern=/^[a-f0-9]{64}$/;
 const resetDevice={selectedDeviceId:null,deviceHash:null,deviceName:null,leaseId:null,heartbeatAt:null,actualStatus:'OFFLINE',actualRevision:-1,actualTrackId:null,actualPosition:0,lastError:null,revision:{increment:1}} as const;
 const sessionIsLive=(session:any,staffId:string,now:Date)=>Boolean(session&&session.staffId===staffId&&!session.revokedAt&&session.expiresAt>now&&session.staff?.isActive&&session.sessionVersion===session.staff.sessionVersion);
@@ -41,13 +44,17 @@ export class MusicService {
     const pids=new Set<string>(),tids=new Set<string>();
     for(const b of branches){const s=b.musicStore; if(s?.effectivePlaylistId)pids.add(s.effectivePlaylistId); if(s?.manualPlaylistId)pids.add(s.manualPlaylistId); if(s?.actualTrackId)tids.add(s.actualTrackId);}
     const [pls,ts]=await Promise.all([this.db.musicPlaylist.findMany({where:{id:{in:[...pids]}},select:{id:true,name:true}}),this.db.musicTrack.findMany({where:{id:{in:[...tids]}},select:{id:true,title:true,artist:true,duration:true}})]);
-    const pm=new Map(pls.map(p=>[p.id,p.name])),tm=new Map(ts.map(t=>[t.id,t]));
+    const pm=new Map(pls.map(p=>[p.id,p.name]));
+    pm.set(OWN_PLAYLIST,'Nhạc của tôi');
+    for(const id of pids)if(id.startsWith(SINGLE_PREFIX))pm.set(id,'Phát một bài');
+    const tm=new Map(ts.map(t=>[t.id,t]));
     return branches.filter(b=>(isAdmin&&all)||b.musicStore?.enabled).map(b=>{
       const s=b.musicStore;
       const status=s?actualStatus(s):'DISABLED';
       const actualTrack=s?.actualTrackId?tm.get(s.actualTrackId)||null:null;
+      const requestedPlaylistId=s?.mode==='MANUAL'?s.manualPlaylistId:s?.effectivePlaylistId;
       return {branchId:b.id,branchName:b.name,enabled:!!s?.enabled,paired:!!s?.deviceHash,deviceName:s?.deviceName||null,selectedDeviceId:s?.selectedDeviceId||null,
-        status,playlistId:s?.effectivePlaylistId||s?.manualPlaylistId||null,playlistName:pm.get(s?.effectivePlaylistId||s?.manualPlaylistId||'')||null,
+        status,playlistId:requestedPlaylistId||null,playlistName:pm.get(requestedPlaylistId||'')||null,
         track:actualTrack,position:s?.actualPosition||0,volume:s?.volume??55,mode:s?.mode||'MANUAL',manualPlaylistId:s?.manualPlaylistId||null,
         desiredPlaying:!!s?.desiredPlaying,manualPlaying:s?.manualPlaying??true,schedule:s?.schedule||[],heartbeatAt:s?.heartbeatAt||null,lastError:s?.lastError||null,revision:s?.revision||0};
     });
@@ -123,10 +130,16 @@ export class MusicService {
   }
   async playlists(u:any){
     this.requireAdmin(u);
-    return this.db.musicPlaylist.findMany({orderBy:{name:'asc'},include:{items:{orderBy:{position:'asc'},include:{track:{select:fields}}}}});
+    const [saved,own]=await Promise.all([
+      this.db.musicPlaylist.findMany({orderBy:{name:'asc'},include:{items:{orderBy:{position:'asc'},include:{track:{select:fields}}}}}),
+      this.db.musicTrack.findMany({where:{source:'OWN',status:'READY'},orderBy:[{createdAt:'asc'},{id:'asc'}],select:fields})
+    ]);
+    // Smart playlist is derived from the library, not a duplicate of the audio
+    // files or a snapshot that requires backfill. Stable ID works in schedules.
+    return [{id:OWN_PLAYLIST,name:'Nhạc của tôi',description:'Tự động cập nhật nhạc riêng đã tải lên',shuffle:true,kind:'OWN',items:own.map((track,position)=>({id:OWN_PLAYLIST+':'+track.id,trackId:track.id,position,track}))},...saved];
   }
   async savePlaylist(u:any,b:any,id?:string){
-    this.requireAdmin(u);const name=clean(b?.name,100);
+    this.requireAdmin(u);if(id&&isSystem(id))throw new BadRequestException('Playlist tự động không sửa trực tiếp.');const name=clean(b?.name,100);
     if(!name||!Array.isArray(b?.trackIds)||b.trackIds.length>2000||b.trackIds.some((x:any)=>typeof x!=='string'))throw new BadRequestException('Playlist không hợp lệ.');
     const ids:string[]=[...new Set<string>(b.trackIds)];
     const n=await this.db.musicTrack.count({where:{id:{in:ids},status:{in:['READY','HIDDEN']}}});
@@ -139,8 +152,61 @@ export class MusicService {
       return p;
     });}catch(e:any){if(e?.code==='P2002')throw new ConflictException('Tên playlist đã tồn tại.');throw e;}
   }
+  async appendPlaylist(u:any,id:string,b:any){
+    this.requireAdmin(u);
+    if(isSystem(id)||!Array.isArray(b?.trackIds)||!b.trackIds.length||b.trackIds.length>2000||b.trackIds.some((x:any)=>typeof x!=='string'||!x))throw new BadRequestException('Chọn playlist và bài hát hợp lệ.');
+    const ids=[...new Set<string>(b.trackIds)];
+    for(let attempt=0;attempt<3;attempt++){
+      try{return await this.db.$transaction(async tx=>{
+        const p=await tx.musicPlaylist.findUnique({where:{id},include:{items:{select:{trackId:true,position:true}}}});
+        if(!p)throw new NotFoundException('Playlist không tồn tại.');
+        if(await tx.musicTrack.count({where:{id:{in:ids},status:{in:['READY','HIDDEN']}}})!==ids.length)throw new BadRequestException('Có bài chưa sẵn sàng.');
+        const present=new Set(p.items.map(i=>i.trackId));
+        const additions=ids.filter(t=>!present.has(t));
+        if(p.items.length+additions.length>2000)throw new BadRequestException('Playlist tối đa 2000 bài.');
+        const start=p.items.reduce((n,i)=>Math.max(n,i.position+1),0);
+        // Updating the parent serializes appends with other edits.
+        if(additions.length){
+          await tx.musicPlaylist.update({where:{id},data:{updatedAt:new Date()}});
+          await tx.musicPlaylistItem.createMany({data:additions.map((trackId,i)=>({playlistId:id,trackId,position:start+i}))});
+        }
+        return {added:additions.length};
+      },{isolationLevel:'Serializable'});}catch(e:any){if(e?.code!=='P2034'&&e?.code!=='P2002')throw e;if(attempt===2)throw new ConflictException('Playlist vừa thay đổi, thử lại.');}
+    }
+  }
+  async playAtBranches(u:any,b:any){
+    this.requireAdmin(u);
+    if(!Array.isArray(b?.branchIds)||!b.branchIds.length||b.branchIds.length>100||b.branchIds.some((id:any)=>typeof id!=='string'||!id||id.length>200))throw new BadRequestException('Chọn chi nhánh.');
+    if(b?.kind!=='TRACK'&&b?.kind!=='PLAYLIST')throw new BadRequestException('Chọn bài hát hoặc playlist.');
+    const id=clean(b.id,200);
+    if(!id||(isSystem(id)&&id!==OWN_PLAYLIST)||(b.kind==='TRACK'&&isSystem(id)))throw new BadRequestException('Nguồn phát không hợp lệ.');
+    const pid=b.kind==='TRACK'?SINGLE_PREFIX+id:id;
+    if(!(await this.queue(pid)).items.length)throw new BadRequestException('Không có bài sẵn sàng để phát.');
+    const results:{branchId:string;ok:boolean;message?:string}[]=[];
+    for(const branchId of new Set<string>(b.branchIds)){
+      try{
+        await this.db.$transaction(async tx=>{
+          const s=await tx.musicStore.findUnique({where:{branchId},include:{branch:{select:{isActive:true}},selectedDevice:true}});
+          const d=s?.selectedDevice;
+          if(!s?.branch.isActive||!d||d.branchId!==branchId||s.deviceHash!==d.secretHash)throw new ConflictException('Chưa chọn máy phát cho chi nhánh.');
+          const now=new Date();
+          const session=await tx.staffSession.findUnique({where:{id:d.sessionId},select:{staffId:true,revokedAt:true,expiresAt:true,sessionVersion:true,staff:{select:{isActive:true,sessionVersion:true}}}});
+          if(now.getTime()-d.lastSeenAt.getTime()>DEVICE_ONLINE_MS||!sessionIsLive(session,d.staffId,now))throw new ConflictException('Máy phát đang offline.');
+          if(!s.enabled&&b.enableDisabled!==true)throw new ConflictException('Chi nhánh đang tắt nhạc.');
+          // Never change the approved device, volume or schedule. Enabling and
+          // selecting the source are one DB write, no half-applied command.
+          await tx.musicStore.update({where:{branchId},data:{enabled:true,mode:'MANUAL',manualPlaylistId:pid,manualPlaying:true,pauseUntil:null,cursor:0,lastError:null,revision:{increment:1}}});
+        },{isolationLevel:'Serializable'});
+        results.push({branchId,ok:true});
+      }catch(e:any){
+        results.push({branchId,ok:false,message:e?.status===409?e.message:'Không gửi được lệnh. Làm mới và thử lại.'});
+      }
+    }
+    return {results};
+  }
   async deletePlaylist(u:any,id:string){
     this.requireAdmin(u);
+    if(isSystem(id))throw new BadRequestException('Không xóa playlist tự động.');
     // Keep schedules and branch assignment explicit; no dangling IDs.
     const stores=await this.db.musicStore.findMany({select:{manualPlaylistId:true,effectivePlaylistId:true,schedule:true}});
     if(stores.some(s=>s.manualPlaylistId===id||s.effectivePlaylistId===id||(Array.isArray(s.schedule)&&s.schedule.some((r:any)=>r?.playlistId===id))))throw new ConflictException('Playlist đang được gán cho chi nhánh. Gỡ lịch và playlist trước.');
@@ -153,7 +219,7 @@ export class MusicService {
     if(b?.volume!==undefined)data.volume=integer(b.volume,0,100);
     if(b?.mode==='AUTO'||b?.mode==='MANUAL')data.mode=b.mode;
     if(b?.manualPlaylistId!==undefined){
-      if(b.manualPlaylistId!==null&&!(await this.db.musicPlaylist.findUnique({where:{id:clean(b.manualPlaylistId)}})))throw new BadRequestException('Playlist không tồn tại.');
+      if(b.manualPlaylistId!==null&&clean(b.manualPlaylistId)!==OWN_PLAYLIST&&!(await this.db.musicPlaylist.findUnique({where:{id:clean(b.manualPlaylistId)}})))throw new BadRequestException('Playlist không tồn tại.');
       data.manualPlaylistId=b.manualPlaylistId===null?null:clean(b.manualPlaylistId);
     }
     if(b?.schedule!==undefined){
@@ -163,7 +229,7 @@ export class MusicService {
         return {days:[...new Set<number>(r.days)],start:r.start,end:r.end,playlistId:r.playlistId};
       });
       for(let i=0;i<rules.length;i++)for(let k=i+1;k<rules.length;k++){const a=rules[i],c=rules[k];if(a.days.some(d=>c.days.includes(d))&&a.start<c.end&&c.start<a.end)throw new BadRequestException('Hai khung giờ bị chồng lấn.');}
-      const ids=[...new Set(rules.map(r=>r.playlistId))];
+      const ids=[...new Set(rules.map(r=>r.playlistId))].filter(pid=>pid!==OWN_PLAYLIST);
       if(await this.db.musicPlaylist.count({where:{id:{in:ids}}})!==ids.length)throw new BadRequestException('Playlist không tồn tại.');
       data.schedule=rules;
     }
@@ -253,16 +319,22 @@ export class MusicService {
     this.requireAdmin(u);const s=await this.store(id);
     const data:any={revision:{increment:1}};
     switch(b?.action){
-      case 'PLAY': data.mode='MANUAL';data.manualPlaying=true;data.pauseUntil=null;data.manualPlaylistId=s.effectivePlaylistId||s.manualPlaylistId;break;
-      case 'PAUSE': data.mode='MANUAL';data.manualPlaying=false;data.manualPlaylistId=s.effectivePlaylistId||s.manualPlaylistId;break;
+      case 'PLAY': {
+        const pid=s.mode==='MANUAL'?s.manualPlaylistId:s.effectivePlaylistId||s.manualPlaylistId;
+        if(!(await this.queue(pid)).items.length)throw new BadRequestException('Chọn playlist có bài sẵn sàng trước khi phát.');
+        Object.assign(data,{mode:'MANUAL',manualPlaying:true,pauseUntil:null,manualPlaylistId:pid,lastError:null});break;
+      }
+      case 'PAUSE': data.mode='MANUAL';data.manualPlaying=false;data.manualPlaylistId=s.mode==='MANUAL'?s.manualPlaylistId:s.effectivePlaylistId||s.manualPlaylistId;break;
       case 'AUTO': data.mode='AUTO';data.pauseUntil=null;break;
       case 'VOLUME':data.volume=integer(b.volume,0,100);break;
       case 'PLAYLIST': {
-        const p=await this.db.musicPlaylist.findUnique({where:{id:clean(b.playlistId)}});if(!p)throw new BadRequestException('Playlist không tồn tại.');
-        Object.assign(data,{mode:'MANUAL',manualPlaylistId:p.id,manualPlaying:true,pauseUntil:null,cursor:0});break;
+        const pid=clean(b.playlistId);
+        if(!pid||(pid!==OWN_PLAYLIST&&!(await this.db.musicPlaylist.findUnique({where:{id:pid}}))))throw new BadRequestException('Playlist không tồn tại.');
+        if(!(await this.queue(pid)).items.length)throw new BadRequestException('Playlist chưa có bài sẵn sàng.');
+        Object.assign(data,{mode:'MANUAL',manualPlaylistId:pid,manualPlaying:true,pauseUntil:null,cursor:0,lastError:null});break;
       }
       case 'NEXT': case 'PREVIOUS': {
-        const p=await this.queue(s.effectivePlaylistId||s.manualPlaylistId);
+        const p=await this.queue(s.mode==='MANUAL'?s.manualPlaylistId:s.effectivePlaylistId||s.manualPlaylistId);
         data.cursor=nextIndex(s.cursor,p.items.length,b.action==='NEXT'?1:-1,p.shuffle);break;
       }
       default:throw new BadRequestException('Lệnh không hợp lệ.');
@@ -272,6 +344,10 @@ export class MusicService {
     return {ok:true};
   }
   private async queue(pid:string|null){
+    if(pid===OWN_PLAYLIST||pid?.startsWith(SINGLE_PREFIX)){
+      const tracks=await this.db.musicTrack.findMany({where:{status:'READY',...(pid===OWN_PLAYLIST?{source:'OWN'}:{id:pid.slice(SINGLE_PREFIX.length)})},orderBy:[{createdAt:'asc'},{id:'asc'}]});
+      return {items:tracks.map(track=>({trackId:track.id,track})),shuffle:pid===OWN_PLAYLIST};
+    }
     const p=pid?await this.db.musicPlaylist.findUnique({where:{id:pid},include:{items:{where:{track:{status:'READY'}},orderBy:{position:'asc'},include:{track:true}}}}):null;
     return {items:p?.items||[],shuffle:!!p?.shuffle};
   }
@@ -318,12 +394,25 @@ export class MusicService {
     // A racing admin command must not receive a stale queue/revision pair.
     if(cur.effectivePlaylistId!==playlistId||cur.cursor!==cursor||cur.desiredPlaying!==desiredPlaying)throw new ConflictException('Đang cập nhật playlist.');
     const status=['PLAYING','PAUSED','BUFFERING','BLOCKED','ERROR','STOPPED'].includes(b?.status)?b.status:'STOPPED';
-    if(b?.revision===cur.revision && ((!desiredPlaying && status!=="PLAYING")||(!track&&!b?.loadedTrackId)||track?.id===b?.loadedTrackId)){
-      await this.db.musicStore.updateMany({where:{branchId:id,revision:cur.revision,leaseId,deviceHash:hash},data:{actualRevision:cur.revision,actualStatus:status,actualTrackId:track?.id===b?.loadedTrackId?track?.id||null:null,actualPosition:typeof b.position==='number'&&Number.isFinite(b.position)?Math.min(MAX_DURATION,Math.max(0,b.position)):0,lastError:clean(b?.error,400)||null}});
+    const accepted={branchId:id,revision:cur.revision,leaseId,deviceHash:hash,enabled:true};
+    const empty=intended&&!track;
+    if(empty){
+      // A live player has no usable queue, not an indefinitely pending command.
+      await this.db.musicStore.updateMany({where:accepted,data:{actualRevision:cur.revision,actualStatus:'ERROR',actualTrackId:null,actualPosition:0,lastError:playlistId?'Playlist chưa có bài sẵn sàng.':'Chưa chọn playlist.'}});
+    }else if(b?.revision===cur.revision && ((!desiredPlaying && status!=="PLAYING")||(!track&&!b?.loadedTrackId)||track?.id===b?.loadedTrackId||(!b?.loadedTrackId&&['ERROR','BUFFERING','BLOCKED'].includes(status)))){
+      await this.db.musicStore.updateMany({where:accepted,data:{actualRevision:cur.revision,actualStatus:status,actualTrackId:track?.id===b?.loadedTrackId?track?.id||null:null,actualPosition:typeof b.position==='number'&&Number.isFinite(b.position)?Math.min(MAX_DURATION,Math.max(0,b.position)):0,lastError:clean(b?.error,400)||null}});
     }
     const shouldLoad=track&&desiredPlaying&&(b?.loadedTrackId!==track.id||b?.refreshUrl===true);
-    return {revision:cur.revision,playing:desiredPlaying,volume:cur.volume,playlistId,track:track?{id:track.id,title:track.title,artist:track.artist,duration:track.duration}:null,
-      url:shouldLoad?await this.storage.play(track.objectKey,track.duration):null,leaseMs:LEASE_MS};
+    let url:string|null=null;
+    if(shouldLoad&&track){
+      try{url=await this.storage.play(track.objectKey,track.duration);}
+      catch{
+        // Persist signing failures on the admin dashboard without leaking R2 keys.
+        await this.db.musicStore.updateMany({where:accepted,data:{actualRevision:cur.revision,actualStatus:'ERROR',actualTrackId:null,actualPosition:0,lastError:'Không tạo được link phát từ kho R2. Kiểm tra cấu hình lưu trữ.'}});
+        throw new ServiceUnavailableException('Không tạo được link phát từ kho R2.');
+      }
+    }
+    return {revision:cur.revision,playing:desiredPlaying,volume:cur.volume,playlistId,track:track?{id:track.id,title:track.title,artist:track.artist,duration:track.duration}:null,url,leaseMs:LEASE_MS};
   }
   async local(u:any,id:string,b:any){
     this.requireAdmin(u);

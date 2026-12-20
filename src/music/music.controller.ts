@@ -14,6 +14,8 @@ export class MusicController {
   @Get('playlists') playlists(@Req() r:any){return this.service.playlists(r.user);}
   @Post('playlists') createPlaylist(@Req() r:any,@Body() b:any){return this.service.savePlaylist(r.user,b);}
   @Patch('playlists/:id') editPlaylist(@Req() r:any,@Param('id') id:string,@Body() b:any){return this.service.savePlaylist(r.user,b,id);}
+  @Post('playlists/:id/append') appendPlaylist(@Req() r:any,@Param('id') id:string,@Body() b:any){return this.service.appendPlaylist(r.user,id,b);}
+  @Post('play-at-branches') playAtBranches(@Req() r:any,@Body() b:any){return this.service.playAtBranches(r.user,b);}
   @Delete('playlists/:id') deletePlaylist(@Req() r:any,@Param('id') id:string){return this.service.deletePlaylist(r.user,id);}
   @Post('devices/heartbeat') deviceHeartbeat(@Req() r:any,@Body() b:any){return this.service.deviceHeartbeat(r.user,b);}
   @Get('devices') devices(@Req() r:any){return this.service.devices(r.user);}
