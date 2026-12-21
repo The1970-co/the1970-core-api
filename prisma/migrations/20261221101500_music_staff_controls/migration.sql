@@ -1,0 +1,2 @@
+ALTER TABLE "MusicStore" ADD COLUMN "staffPlaylistIds" TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
+ADD COLUMN "staffPaused" BOOLEAN NOT NULL DEFAULT false;

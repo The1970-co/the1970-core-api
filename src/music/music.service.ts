@@ -10,7 +10,7 @@ const OWN_PLAYLIST='system:own';
 const SINGLE_PREFIX='system:track:';
 const isSystem=(id:string)=>id.startsWith('system:');
 const deviceKeyPattern=/^[a-f0-9]{64}$/;
-const resetDevice={selectedDeviceId:null,deviceHash:null,deviceName:null,leaseId:null,heartbeatAt:null,actualStatus:'OFFLINE',actualRevision:-1,actualTrackId:null,actualPosition:0,lastError:null,revision:{increment:1}} as const;
+const resetDevice={staffPaused:false,selectedDeviceId:null,deviceHash:null,deviceName:null,leaseId:null,heartbeatAt:null,actualStatus:'OFFLINE',actualRevision:-1,actualTrackId:null,actualPosition:0,lastError:null,revision:{increment:1}} as const;
 const sessionIsLive=(session:any,staffId:string,now:Date)=>Boolean(session&&session.staffId===staffId&&!session.revokedAt&&session.expiresAt>now&&session.staff?.isActive&&session.sessionVersion===session.staff.sessionVersion);
 const MAX_DURATION=24*60*60;
 const MIME:Record<string,string>= {mp3:'audio/mpeg',m4a:'audio/mp4',mp4:'video/mp4',webm:'audio/webm',ogg:'audio/ogg',opus:'audio/ogg',wav:'audio/wav',flac:'audio/flac',aac:'audio/aac'};
@@ -56,7 +56,7 @@ export class MusicService {
       return {branchId:b.id,branchName:b.name,enabled:!!s?.enabled,paired:!!s?.deviceHash,deviceName:s?.deviceName||null,selectedDeviceId:s?.selectedDeviceId||null,
         status,playlistId:requestedPlaylistId||null,playlistName:pm.get(requestedPlaylistId||'')||null,
         track:actualTrack,position:s?.actualPosition||0,volume:s?.volume??55,mode:s?.mode||'MANUAL',manualPlaylistId:s?.manualPlaylistId||null,
-        desiredPlaying:!!s?.desiredPlaying,manualPlaying:s?.manualPlaying??true,schedule:s?.schedule||[],heartbeatAt:s?.heartbeatAt||null,lastError:s?.lastError||null,revision:s?.revision||0};
+        desiredPlaying:!!s?.desiredPlaying,manualPlaying:s?.manualPlaying??true,staffPaused:s?.staffPaused??false,...(isAdmin?{staffPlaylistIds:s?.staffPlaylistIds||[]}:{}),schedule:s?.schedule||[],heartbeatAt:s?.heartbeatAt||null,lastError:s?.lastError||null,revision:s?.revision||0};
     });
   }
   async library(u:any,q:any,source:any,offset:any,limit:any){
@@ -195,7 +195,7 @@ export class MusicService {
           if(!s.enabled&&b.enableDisabled!==true)throw new ConflictException('Chi nhánh đang tắt nhạc.');
           // Never change the approved device, volume or schedule. Enabling and
           // selecting the source are one DB write, no half-applied command.
-          await tx.musicStore.update({where:{branchId},data:{enabled:true,mode:'MANUAL',manualPlaylistId:pid,manualPlaying:true,pauseUntil:null,cursor:0,lastError:null,revision:{increment:1}}});
+          await tx.musicStore.update({where:{branchId},data:{enabled:true,mode:'MANUAL',manualPlaylistId:pid,manualPlaying:true,staffPaused:false,pauseUntil:null,cursor:0,lastError:null,revision:{increment:1}}});
         },{isolationLevel:'Serializable'});
         results.push({branchId,ok:true});
       }catch(e:any){
@@ -208,19 +208,26 @@ export class MusicService {
     this.requireAdmin(u);
     if(isSystem(id))throw new BadRequestException('Không xóa playlist tự động.');
     // Keep schedules and branch assignment explicit; no dangling IDs.
-    const stores=await this.db.musicStore.findMany({select:{manualPlaylistId:true,effectivePlaylistId:true,schedule:true}});
-    if(stores.some(s=>s.manualPlaylistId===id||s.effectivePlaylistId===id||(Array.isArray(s.schedule)&&s.schedule.some((r:any)=>r?.playlistId===id))))throw new ConflictException('Playlist đang được gán cho chi nhánh. Gỡ lịch và playlist trước.');
+    const stores=await this.db.musicStore.findMany({select:{manualPlaylistId:true,effectivePlaylistId:true,schedule:true,staffPlaylistIds:true}});
+    if(stores.some(s=>s.manualPlaylistId===id||s.effectivePlaylistId===id||s.staffPlaylistIds.includes(id)||(Array.isArray(s.schedule)&&s.schedule.some((r:any)=>r?.playlistId===id))))throw new ConflictException('Playlist đang được gán cho chi nhánh. Gỡ lịch, playlist đang phát và quyền playlist nhân viên trước.');
     await this.db.musicPlaylist.delete({where:{id}});return {ok:true};
   }
   async configure(u:any,id:string,b:any){
     this.requireAdmin(u);await this.store(id);
     const data:any={revision:{increment:1}};
-    if(typeof b?.enabled==='boolean')data.enabled=b.enabled;
+    if(typeof b?.enabled==='boolean'){data.enabled=b.enabled;if(b.enabled)data.staffPaused=false;}
     if(b?.volume!==undefined)data.volume=integer(b.volume,0,100);
-    if(b?.mode==='AUTO'||b?.mode==='MANUAL')data.mode=b.mode;
+    if(b?.mode==='AUTO'||b?.mode==='MANUAL'){data.mode=b.mode;data.staffPaused=false;}
+    if(b?.staffPlaylistIds!==undefined){
+      if(!Array.isArray(b.staffPlaylistIds)||b.staffPlaylistIds.length>200||b.staffPlaylistIds.some((pid:any)=>typeof pid!=='string'||!pid||pid.length>200||(isSystem(pid)&&pid!==OWN_PLAYLIST)))throw new BadRequestException('Danh sách playlist nhân viên không hợp lệ.');
+      const ids=[...new Set<string>(b.staffPlaylistIds)];
+      const saved=ids.filter(pid=>pid!==OWN_PLAYLIST);
+      if(saved.length&&await this.db.musicPlaylist.count({where:{id:{in:saved}}})!==saved.length)throw new BadRequestException('Playlist không tồn tại.');
+      data.staffPlaylistIds=ids;
+    }
     if(b?.manualPlaylistId!==undefined){
       if(b.manualPlaylistId!==null&&clean(b.manualPlaylistId)!==OWN_PLAYLIST&&!(await this.db.musicPlaylist.findUnique({where:{id:clean(b.manualPlaylistId)}})))throw new BadRequestException('Playlist không tồn tại.');
-      data.manualPlaylistId=b.manualPlaylistId===null?null:clean(b.manualPlaylistId);
+      data.manualPlaylistId=b.manualPlaylistId===null?null:clean(b.manualPlaylistId);data.staffPaused=false;
     }
     if(b?.schedule!==undefined){
       if(!Array.isArray(b.schedule)||b.schedule.length>25)throw new BadRequestException('Lịch phát không hợp lệ.');
@@ -329,15 +336,15 @@ export class MusicService {
       case 'PLAY': {
         const pid=s.mode==='MANUAL'?s.manualPlaylistId:s.effectivePlaylistId||s.manualPlaylistId;
         if(!(await this.queue(pid)).items.length)throw new BadRequestException('Chọn playlist có bài sẵn sàng trước khi phát.');
-        Object.assign(data,{mode:'MANUAL',manualPlaying:true,pauseUntil:null,manualPlaylistId:pid,lastError:null});break;
+        Object.assign(data,{mode:'MANUAL',manualPlaying:true,staffPaused:false,pauseUntil:null,manualPlaylistId:pid,lastError:null});break;
       }
-      case 'PAUSE': data.mode='MANUAL';data.manualPlaying=false;data.manualPlaylistId=s.mode==='MANUAL'?s.manualPlaylistId:s.effectivePlaylistId||s.manualPlaylistId;break;
-      case 'AUTO': data.mode='AUTO';data.pauseUntil=null;break;
+      case 'PAUSE': data.mode='MANUAL';data.manualPlaying=false;data.staffPaused=false;data.pauseUntil=null;data.manualPlaylistId=s.mode==='MANUAL'?s.manualPlaylistId:s.effectivePlaylistId||s.manualPlaylistId;break;
+      case 'AUTO': data.mode='AUTO';data.staffPaused=false;data.pauseUntil=null;break;
       case 'PLAYLIST': {
         const pid=clean(b.playlistId);
         if(!pid||(pid!==OWN_PLAYLIST&&!(await this.db.musicPlaylist.findUnique({where:{id:pid}}))))throw new BadRequestException('Playlist không tồn tại.');
         if(!(await this.queue(pid)).items.length)throw new BadRequestException('Playlist chưa có bài sẵn sàng.');
-        Object.assign(data,{mode:'MANUAL',manualPlaylistId:pid,manualPlaying:true,pauseUntil:null,cursor:0,lastError:null});break;
+        Object.assign(data,{mode:'MANUAL',manualPlaylistId:pid,manualPlaying:true,staffPaused:false,pauseUntil:null,cursor:0,lastError:null});break;
       }
       case 'NEXT': case 'PREVIOUS': {
         const p=await this.queue(s.mode==='MANUAL'?s.manualPlaylistId:s.effectivePlaylistId||s.manualPlaylistId);
@@ -385,7 +392,7 @@ export class MusicService {
     if(cur.leaseId!==leaseId||cur.deviceHash!==hash||!cur.enabled)throw new ForbiddenException();
     const rule=cur.mode==='AUTO'?selectRule((Array.isArray(cur.schedule)?cur.schedule:[]) as MusicRule[],now):null;
     const playlistId=cur.mode==='AUTO'?(rule?.playlistId||null):cur.manualPlaylistId;
-    const intended=(cur.mode==='AUTO'?!!rule:cur.manualPlaying)&&(!cur.pauseUntil||cur.pauseUntil<=now);
+    const intended=(cur.mode==='AUTO'?!!rule:cur.manualPlaying)&&!cur.staffPaused&&(!cur.pauseUntil||cur.pauseUntil<=now);
     let queue=await this.queue(playlistId);
     let cursor=playlistId===cur.effectivePlaylistId?Math.min(cur.cursor,Math.max(0,queue.items.length-1)):0;
     const desiredPlaying=intended&&queue.items.length>0;
@@ -421,29 +428,49 @@ export class MusicService {
         throw new ServiceUnavailableException('Không tạo được link phát từ kho R2.');
       }
     }
-    return {revision:cur.revision,playing:desiredPlaying,volume:cur.volume,playlistId,track:track?{id:track.id,title:track.title,artist:track.artist,duration:track.duration}:null,url,leaseMs:LEASE_MS};
+    return {revision:cur.revision,playing:desiredPlaying,volume:cur.volume,playlistId,localControl:!!cur.selectedDeviceId,staffPaused:cur.staffPaused,track:track?{id:track.id,title:track.title,artist:track.artist,duration:track.duration}:null,url,leaseMs:LEASE_MS};
   }
   async local(u:any,id:string,b:any){
-    // Staff may change ONLY volume, on the selected authenticated player
-    // holding the current lease. Legacy admin-only transport stays compatible.
-    if(b?.action!=='VOLUME')this.requireAdmin(u);
+    const action=b?.action;
+    if(!['VOLUME','PAUSE','RESUME','PLAYLISTS','PLAYLIST'].includes(action))throw new BadRequestException('Lệnh không hợp lệ.');
+    // Staff can only act on their active branch and the selected authenticated
+    // device holding the live audio lease, never on a second tab or another store.
     const {s,leaseId,hash}=await this.verifyDevice(u,id,b);
     if(s.leaseId!==leaseId||!s.leaseUntil||s.leaseUntil<=new Date())throw new ForbiddenException('Tab này không giữ quyền phát.');
+    if(!s.selectedDeviceId&&!admin(u))throw new ForbiddenException('Chỉ máy phát được chọn mới được điều khiển.');
     const leaseWhere={branchId:id,enabled:true,leaseId,deviceHash:hash,selectedDeviceId:s.selectedDeviceId,leaseUntil:{gt:new Date()}};
-    if(b?.action==='VOLUME'){
-      if(!s.selectedDeviceId&&!admin(u))throw new ForbiddenException('Chỉ máy phát được chọn mới được chỉnh âm lượng.');
+    if(action==='VOLUME'){
       const volume=integer(b.volume,0,100);
       const r=await this.db.musicStore.updateMany({where:leaseWhere,data:{volume}});
       if(!r.count)throw new ConflictException('Máy phát đã đổi. Thử lại.');
       return {ok:true,volume};
     }
+    const allowed=s.staffPlaylistIds||[];
+    if(action==='PLAYLISTS'){
+      const ids=allowed.filter(pid=>!isSystem(pid));
+      const saved=ids.length?await this.db.musicPlaylist.findMany({where:{id:{in:ids},items:{some:{track:{status:'READY'}}}},select:{id:true,name:true},orderBy:{name:'asc'}}):[];
+      const own=allowed.includes(OWN_PLAYLIST)&&await this.db.musicTrack.count({where:{source:'OWN',status:'READY'}})>0;
+      return {playlists:[...(own?[{id:OWN_PLAYLIST,name:'Nhạc của tôi'}]:[]),...saved]};
+    }
     const data:any={revision:{increment:1}};
-    if(b.action==='PAUSE')data.pauseUntil=new Date(Date.now()+600000);
-    else if(b.action==='RESUME')data.pauseUntil=null;
-    else throw new BadRequestException('Lệnh không hợp lệ.');
+    if(action==='PAUSE'){
+      // Leave the queue, cursor, AUTO schedule and admin master switch intact.
+      data.staffPaused=true;
+    }else if(action==='RESUME'){
+      // Resume a local pause only; never reverse an admin's stop command.
+      if(!s.staffPaused&&(!s.pauseUntil||s.pauseUntil<=new Date()))throw new ForbiddenException('Nhạc đã dừng từ Admin hoặc chưa đến lịch phát.');
+      data.staffPaused=false;data.pauseUntil=null;
+    }else{
+      const pid=clean(b.playlistId,200);
+      if(!pid||!allowed.includes(pid)||(isSystem(pid)&&pid!==OWN_PLAYLIST))throw new ForbiddenException('Playlist này chưa được Admin cấp quyền.');
+      if(!(await this.queue(pid)).items.length)throw new BadRequestException('Playlist chưa có bài sẵn sàng.');
+      Object.assign(data,{mode:'MANUAL',manualPlaylistId:pid,manualPlaying:true,staffPaused:false,pauseUntil:null,cursor:0,lastError:null});
+    }
+    // A concurrent admin change (including changing the allowlist) invalidates
+    // the staff command; validate against the same revision under the live lease.
     const r=await this.db.musicStore.updateMany({where:{...leaseWhere,revision:s.revision},data});
-    if(!r.count)throw new ConflictException('Thử lại.');
-    return {ok:true};
+    if(!r.count)throw new ConflictException('Trạng thái vừa thay đổi. Thử lại.');
+    return {ok:true,revision:s.revision+1};
   }
   async release(u:any,id:string,b:any){
     const {leaseId,hash}=await this.verifyDevice(u,id,b);

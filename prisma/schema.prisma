@@ -4408,6 +4408,8 @@ model MusicStore {
   mode                String   @default("MANUAL")
   manualPlaylistId    String?
   manualPlaying       Boolean  @default(true)
+  staffPlaylistIds    String[] @default([])
+  staffPaused         Boolean  @default(false)
   schedule            Json     @default("[]")
   effectivePlaylistId String?
   desiredPlaying      Boolean  @default(false)
