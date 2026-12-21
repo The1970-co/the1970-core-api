@@ -317,6 +317,13 @@ export class MusicService {
   }
   async command(u:any,id:string,b:any){
     this.requireAdmin(u);const s=await this.store(id);
+    // Volume is independent of the playback queue and must not invalidate
+    // an in-flight advance or cause a conflict with a player heartbeat.
+    if(b?.action==='VOLUME'){
+      const volume=integer(b.volume,0,100);
+      await this.db.musicStore.update({where:{branchId:id},data:{volume}});
+      return {ok:true,volume};
+    }
     const data:any={revision:{increment:1}};
     switch(b?.action){
       case 'PLAY': {
@@ -326,7 +333,6 @@ export class MusicService {
       }
       case 'PAUSE': data.mode='MANUAL';data.manualPlaying=false;data.manualPlaylistId=s.mode==='MANUAL'?s.manualPlaylistId:s.effectivePlaylistId||s.manualPlaylistId;break;
       case 'AUTO': data.mode='AUTO';data.pauseUntil=null;break;
-      case 'VOLUME':data.volume=integer(b.volume,0,100);break;
       case 'PLAYLIST': {
         const pid=clean(b.playlistId);
         if(!pid||(pid!==OWN_PLAYLIST&&!(await this.db.musicPlaylist.findUnique({where:{id:pid}}))))throw new BadRequestException('Playlist không tồn tại.');
@@ -372,6 +378,9 @@ export class MusicService {
     // Single lease, atomic in PostgreSQL, including across backend replicas.
     const held=await this.db.musicStore.updateMany({where:{branchId:id,enabled:true,deviceHash:hash,OR:[{leaseId},{leaseUntil:null},{leaseUntil:{lte:now}}]},data:{leaseId,leaseUntil:new Date(now.getTime()+LEASE_MS),heartbeatAt:now}});
     if(!held.count)throw new ConflictException('Máy phát đang hoạt động ở tab khác. Hãy đóng tab đó và chờ tối đa 36 giây.');
+    // A verified playback heartbeat is also evidence that its selected
+    // browser is online, even if background registry polling is throttled.
+    if(s.selectedDeviceId)await this.db.musicDevice.updateMany({where:{id:s.selectedDeviceId,secretHash:hash,branchId:id,staffId:String(u?.id||u?.sub||''),sessionId:String(u?.sessionId||''),lastSeenAt:{lt:new Date(now.getTime()-15000)}},data:{lastSeenAt:now}});
     let cur=await this.db.musicStore.findUniqueOrThrow({where:{branchId:id}});
     if(cur.leaseId!==leaseId||cur.deviceHash!==hash||!cur.enabled)throw new ForbiddenException();
     const rule=cur.mode==='AUTO'?selectRule((Array.isArray(cur.schedule)?cur.schedule:[]) as MusicRule[],now):null;
@@ -415,15 +424,24 @@ export class MusicService {
     return {revision:cur.revision,playing:desiredPlaying,volume:cur.volume,playlistId,track:track?{id:track.id,title:track.title,artist:track.artist,duration:track.duration}:null,url,leaseMs:LEASE_MS};
   }
   async local(u:any,id:string,b:any){
-    this.requireAdmin(u);
+    // Staff may change ONLY volume, on the selected authenticated player
+    // holding the current lease. Legacy admin-only transport stays compatible.
+    if(b?.action!=='VOLUME')this.requireAdmin(u);
     const {s,leaseId,hash}=await this.verifyDevice(u,id,b);
     if(s.leaseId!==leaseId||!s.leaseUntil||s.leaseUntil<=new Date())throw new ForbiddenException('Tab này không giữ quyền phát.');
+    const leaseWhere={branchId:id,enabled:true,leaseId,deviceHash:hash,selectedDeviceId:s.selectedDeviceId,leaseUntil:{gt:new Date()}};
+    if(b?.action==='VOLUME'){
+      if(!s.selectedDeviceId&&!admin(u))throw new ForbiddenException('Chỉ máy phát được chọn mới được chỉnh âm lượng.');
+      const volume=integer(b.volume,0,100);
+      const r=await this.db.musicStore.updateMany({where:leaseWhere,data:{volume}});
+      if(!r.count)throw new ConflictException('Máy phát đã đổi. Thử lại.');
+      return {ok:true,volume};
+    }
     const data:any={revision:{increment:1}};
-    if(b.action==='VOLUME')data.volume=integer(b.volume,30,75);
-    else if(b.action==='PAUSE')data.pauseUntil=new Date(Date.now()+600000);
+    if(b.action==='PAUSE')data.pauseUntil=new Date(Date.now()+600000);
     else if(b.action==='RESUME')data.pauseUntil=null;
     else throw new BadRequestException('Lệnh không hợp lệ.');
-    const r=await this.db.musicStore.updateMany({where:{branchId:id,revision:s.revision,leaseId,deviceHash:hash},data});
+    const r=await this.db.musicStore.updateMany({where:{...leaseWhere,revision:s.revision},data});
     if(!r.count)throw new ConflictException('Thử lại.');
     return {ok:true};
   }
