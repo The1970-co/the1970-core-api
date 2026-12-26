@@ -10,6 +10,7 @@ import { CreateGhnShipmentDto } from "./dto/create-ghn-shipment.dto";
 import { TrackShipmentDto } from "./dto/track-shipment.dto";
 import { AuthTotpService } from "../auth-totp/auth-totp.service";
 import { CarrierInventoryService } from "./carrier-inventory.service";
+import { saveShipmentTrackingCache } from "./shipment-tracking-cache";
 
 const SHIPMENT_PICKUP_LOCATION_SETTINGS_KEY = "SHIPMENT_PICKUP_LOCATION_SETTINGS";
 
@@ -1337,6 +1338,7 @@ export class ShipmentService implements OnModuleInit, OnModuleDestroy {
         trackingCaches: {
           orderBy: { fetchedAt: "desc" },
           take: 1,
+          select: { fetchedAt: true, expiresAt: true, normalizedJson: true },
         },
       },
     });
@@ -1466,23 +1468,21 @@ export class ShipmentService implements OnModuleInit, OnModuleDestroy {
 
       await this.prisma.$transaction(
         async (tx) => {
-        await tx.shipmentTrackingCache.create({
-          data: {
-            shipmentId: shipment.id,
+        await saveShipmentTrackingCache(tx, {
+          shipmentId: shipment.id,
+          carrier: "AHAMOVE",
+          trackingCode: ahamoveOrderId,
+          payloadJson: raw,
+          normalizedJson: {
             carrier: "AHAMOVE",
             trackingCode: ahamoveOrderId,
-            payloadJson: raw,
-            normalizedJson: {
-              carrier: "AHAMOVE",
-              trackingCode: ahamoveOrderId,
-              shippingStatus,
-              partnerStatus: ahamoveStatus,
-              trackingUrl,
-              driver,
-            },
-            fetchedAt: now,
-            expiresAt,
+            shippingStatus,
+            partnerStatus: ahamoveStatus,
+            trackingUrl,
+            driver,
           },
+          fetchedAt: now,
+          expiresAt,
         });
 
         await tx.shipment.update({
@@ -1599,16 +1599,14 @@ export class ShipmentService implements OnModuleInit, OnModuleDestroy {
 
     await this.prisma.$transaction(
         async (tx) => {
-      await tx.shipmentTrackingCache.create({
-        data: {
-          shipmentId: shipment.id,
-          carrier: shipment.carrier,
-          trackingCode: shipment.trackingCode || "",
-          payloadJson: raw,
-          normalizedJson: normalized,
-          fetchedAt: now,
-          expiresAt,
-        },
+      await saveShipmentTrackingCache(tx, {
+        shipmentId: shipment.id,
+        carrier: shipment.carrier,
+        trackingCode: shipment.trackingCode || "",
+        payloadJson: raw,
+        normalizedJson: normalized,
+        fetchedAt: now,
+        expiresAt,
       });
 
       await tx.shipment.update({
@@ -1901,16 +1899,14 @@ export class ShipmentService implements OnModuleInit, OnModuleDestroy {
 
     await this.prisma.$transaction(
       async (tx) => {
-        await tx.shipmentTrackingCache.create({
-          data: {
-            shipmentId: shipment.id,
-            carrier: shipment.carrier,
-            trackingCode: shipment.trackingCode || "",
-            payloadJson: raw,
-            normalizedJson: normalized,
-            fetchedAt: now,
-            expiresAt,
-          },
+        await saveShipmentTrackingCache(tx, {
+          shipmentId: shipment.id,
+          carrier: shipment.carrier,
+          trackingCode: shipment.trackingCode || "",
+          payloadJson: raw,
+          normalizedJson: normalized,
+          fetchedAt: now,
+          expiresAt,
         });
 
         await tx.shipment.update({

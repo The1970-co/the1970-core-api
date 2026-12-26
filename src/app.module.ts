@@ -47,9 +47,12 @@ import { WebsiteInspirationModule } from './website-inspiration/website-inspirat
 
 import { MusicModule } from "./music/music.module";
 
+import { InternalChatModule } from "./internal-chat/internal-chat.module";
+
 @Module({
   imports: [
     PrismaModule,
+    InternalChatModule,
     MusicModule,
     AuthModule,
     ProductModule,

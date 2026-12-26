@@ -1,0 +1,558 @@
+import {
+  Module,
+  Controller,
+  Get,
+  Post,
+  Param,
+  Query,
+  Req,
+  Body,
+  UseGuards,
+  ForbiddenException,
+  BadRequestException,
+  UseInterceptors,
+  UploadedFile,
+  Sse,
+} from "@nestjs/common";
+import { FileInterceptor } from "@nestjs/platform-express";
+import { Interval } from "@nestjs/schedule";
+import { Subject, filter, map, merge, timer, takeUntil } from "rxjs";
+import { randomUUID } from "node:crypto";
+import { PrismaService } from "../prisma/prisma.service";
+import { JwtGuard } from "../auth/jwt.guard";
+import { AuthModule } from "../auth/auth.module";
+import { ChatStorage } from "./storage";
+import { admin, allowed, can } from "./policy";
+import type { InternalRoom, Prisma } from "@prisma/client";
+function check(ok: unknown, msg = "Dữ liệu chưa hợp lệ."): asserts ok {
+  if (!ok) throw new BadRequestException(msg);
+}
+function requireAccess(ok: unknown) {
+  if (!ok) throw new ForbiddenException("Không có quyền trong kênh này.");
+}
+const labels: Record<string, string> = {
+  branch: "Chi nhánh",
+  finance: "Sổ quỹ",
+  orders: "Đơn hàng",
+  stock: "Chuyển kho",
+};
+const pick = (v: unknown) => (typeof v === "string" ? v.trim() : "");
+const clean = ({ fileKey, nonce, ...p }: any) => p;
+const postId = (v: any) => {
+  const n = Number(v);
+  check(Number.isSafeInteger(n) && n > 0 && n <= 2147483647);
+  return n;
+};
+@Controller("internal-chat")
+@UseGuards(JwtGuard)
+export class ChatController {
+  constructor(
+    private db: PrismaService,
+    private files: ChatStorage,
+  ) {}
+  private updates = new Subject<string>();
+  private async scope(u: any) {
+    requireAccess(can(u, "menu.internal_chat"));
+    const [branches, depts] = await Promise.all([
+      this.db.branch.findMany({
+        where: {
+          isActive: true,
+          ...(!admin(u) ? { id: u.activeBranchId || " " } : {}),
+        },
+        select: { id: true, name: true },
+      }),
+      this.db.department.findMany({
+        where: {
+          isActive: true,
+          ...(!admin(u) ? { members: { some: { staffId: u.id } } } : {}),
+        },
+        select: { id: true, name: true },
+      }),
+    ]);
+    requireAccess(admin(u) || branches.length > 0);
+    return {
+      ...u,
+      branches: branches.map((x) => x.id),
+      depts: depts.map((x) => x.id),
+      branchRows: branches,
+      deptRows: depts,
+    };
+  }
+  private async room(u: any, id: string) {
+    const [r, s] = await Promise.all([
+      this.db.internalRoom.findUnique({ where: { id } }),
+      this.scope(u),
+    ]);
+    if (!r || !allowed(s, r)) throw new ForbiddenException();
+    return r;
+  }
+  private async visible(u: any) {
+    const rooms = await this.db.internalRoom.findMany({
+      where: {
+        OR: [
+          { kind: { in: ["notice", "all"] } },
+          { branchId: { in: u.branches } },
+          { departmentId: { in: u.depts } },
+          { members: { has: u.id } },
+        ],
+      },
+    });
+    return rooms.filter((r) => allowed(u, r));
+  }
+  private async init(u: any) {
+    const rows: Prisma.InternalRoomCreateManyInput[] = [
+      { key: "notice", kind: "notice", title: "Thông báo chung" },
+      { key: "all", kind: "all", title: "Toàn hệ thống" },
+    ];
+    for (const b of u.branchRows)
+      for (const kind of Object.keys(labels))
+        rows.push({ key: randomUUID(), kind, title: b.name, branchId: b.id });
+    for (const d of u.deptRows)
+      rows.push({
+        key: "dept:" + d.id,
+        kind: "dept",
+        title: d.name,
+        departmentId: d.id,
+      });
+    const existing = await this.db.internalRoom.count({
+      where: {
+        OR: [
+          { kind: { in: ["all", "notice"] } },
+          { branchId: { in: u.branches } },
+          { departmentId: { in: u.depts } },
+        ],
+      },
+    });
+    if (existing < rows.length)
+      await this.db.internalRoom.createMany({
+        data: rows,
+        skipDuplicates: true,
+      });
+  }
+  @Get() async list(@Req() req: any) {
+    const u = await this.scope(req.user);
+    await this.init(u);
+    const [rooms, people] = await Promise.all([
+      this.visible(u),
+      this.db.staffUser.findMany({
+        where: { isActive: true },
+        select: { id: true, name: true },
+        orderBy: { name: "asc" },
+      }),
+    ]);
+    const ids = rooms.map((r) => r.id);
+    const counts = await this.db.$queryRaw<
+      { roomId: string; n: number }[]
+    >`SELECT p."roomId",count(*)::int n FROM "InternalPost" p LEFT JOIN "InternalRead" r ON r."roomId"=p."roomId" AND r."staffId"=${u.id} WHERE p."roomId"=ANY(${ids}::text[]) AND p.id>coalesce(r.last,0) AND p.author<>${u.id} GROUP BY p."roomId"`;
+    return {
+      me: u.id,
+      admin: admin(u),
+      assign: can(u, "internal_chat.assign"),
+      people,
+      rooms: rooms.map((r) => {
+        const title = r.branchId
+          ? labels[r.kind] +
+            " · " +
+            u.branchRows.find((b: any) => b.id === r.branchId)?.name
+          : r.kind === "dept"
+            ? u.deptRows.find((d: any) => d.id === r.departmentId)?.name
+            : r.kind === "dm"
+              ? people.find((p) => p.id !== u.id && r.members.includes(p.id))
+                  ?.name || "Tài khoản đã nghỉ"
+              : r.title;
+        return {
+          id: r.id,
+          kind: r.kind,
+          title,
+          revision: r.revision,
+          members: r.members,
+          unread: counts.find((c) => c.roomId === r.id)?.n || 0,
+          send:
+            can(u, "internal_chat.send") && (r.kind !== "notice" || admin(u)),
+        };
+      }),
+    };
+  }
+  @Sse("events") async events(@Req() req: any) {
+    const u = await this.scope(req.user);
+    await this.init(u);
+    const ids = new Set((await this.visible(u)).map((r) => r.id));
+    return merge(
+      timer(0, 20000),
+      this.updates.pipe(filter((id) => ids.has(id) || id === "@" + u.id)),
+    ).pipe(
+      map(() => ({ data: "sync" })),
+      takeUntil(
+        merge(
+          timer(115000),
+          this.updates.pipe(filter((id) => id === "@" + u.id)),
+        ),
+      ),
+    );
+  }
+  @Post("rooms") async create(@Req() req: any, @Body() b: any) {
+    const u = await this.scope(req.user);
+    requireAccess(can(u, "internal_chat.send"));
+    check(
+      Array.isArray(b?.members) &&
+        b.members.length <= 200 &&
+        b.members.every((x: any) => typeof x === "string"),
+    );
+    const members = Array.from(new Set<string>([u.id, ...b.members])).sort();
+    check(
+      members.length > 1 &&
+        (await this.db.staffUser.count({
+          where: { id: { in: members }, isActive: true },
+        })) === members.length,
+    );
+    const dm = b.kind === "dm",
+      title = pick(b.title);
+    requireAccess(dm || admin(u));
+    check(dm ? members.length === 2 : title.length > 0 && title.length <= 80);
+    let room: InternalRoom;
+    if (b.id) {
+      const old = await this.room(u, pick(b.id));
+      requireAccess(!dm && old.kind === "group");
+      room = await this.db.internalRoom.update({
+        where: { id: old.id },
+        data: { title, members, revision: { increment: 1 } },
+      });
+      this.updates.next(old.id);
+    } else {
+      const key = dm ? "dm:" + JSON.stringify(members) : randomUUID();
+      room = await this.db.internalRoom.upsert({
+        where: { key },
+        create: {
+          key,
+          kind: dm ? "dm" : "group",
+          title: dm ? "" : title,
+          members,
+        },
+        update: {},
+      });
+    }
+    members.forEach((id) => this.updates.next("@" + id));
+    return { id: room.id };
+  }
+  @Get(":id/posts") async posts(
+    @Req() req: any,
+    @Param("id") id: string,
+    @Query() q: any,
+  ) {
+    const r = await this.room(req.user, id);
+    const where: Prisma.InternalPostWhereInput = {
+      roomId: id,
+      ...(q.before ? { id: { lt: postId(q.before) } } : {}),
+      ...(pick(q.q)
+        ? { body: { contains: pick(q.q).slice(0, 100), mode: "insensitive" } }
+        : {}),
+      ...(q.mode === "pin"
+        ? { pinned: true }
+        : q.mode === "task"
+          ? { assignee: { not: null } }
+          : {}),
+    };
+    const [items, reads] = await Promise.all([
+      this.db.internalPost.findMany({
+        where,
+        take: 41,
+        orderBy: { id: "desc" },
+      }),
+      this.db.internalRead.findMany({
+        where: { roomId: id, staffId: { not: req.user.id } },
+        select: { last: true },
+      }),
+    ]);
+    const page = items.slice(0, 40).reverse();
+    const quotes = await this.db.internalPost.findMany({
+      where: { roomId: r.id, id: { in: page.map((p) => p.reply || 0) } },
+      select: { id: true, body: true, name: true },
+    });
+    return {
+      more: items.length > 40,
+      items: page.map((p) => ({
+        ...clean(p),
+        quote: quotes.find((x) => x.id === p.reply),
+        seen: reads.filter((x) => x.last >= p.id).length,
+      })),
+    };
+  }
+  @Post(":id/read") async read(
+    @Req() req: any,
+    @Param("id") id: string,
+    @Body() b: any,
+  ) {
+    await this.room(req.user, id);
+    const last = postId(b.last),
+      staff = req.user.id;
+    check(
+      await this.db.internalPost.count({ where: { id: last, roomId: id } }),
+    );
+    const changed = await this.db
+      .$executeRaw`INSERT INTO "InternalRead" ("roomId","staffId","last") VALUES (${id},${staff},${last}::int) ON CONFLICT ("roomId","staffId") DO UPDATE SET "last"=excluded.last WHERE "InternalRead".last < excluded.last`;
+    if (changed) this.updates.next(id);
+    return { ok: true };
+  }
+  private async snapshot(r: InternalRoom, ref: string) {
+    const branchId = r.branchId;
+    check(branchId && ref.length <= 80);
+    if (r.kind === "finance") {
+      const date = new Date(ref + "T00:00:00Z");
+      check(
+        /^\d{4}-\d\d-\d\d$/.test(ref) &&
+          Number.isFinite(+date) &&
+          date.toISOString().startsWith(ref),
+      );
+      const lines = await this.db.dailyCashBalance.findMany({
+        where: { branchId, date, status: "LOCKED" },
+        orderBy: { paymentSourceId: "asc" },
+        select: {
+          paymentSourceId: true,
+          totalReceipt: true,
+          totalPayment: true,
+          closingBalance: true,
+          differenceAmount: true,
+        },
+      });
+      check(lines.length, "Ngày này chưa có nguồn tiền đã chốt.");
+      const sources = await this.db.paymentSource.findMany({
+        where: { id: { in: lines.map((x) => x.paymentSourceId) } },
+        select: { id: true, name: true },
+      });
+      return {
+        title: "Sổ quỹ · " + ref + " · Các nguồn đã chốt",
+        lines: lines.map((x) => ({
+          label:
+            sources.find((s) => s.id === x.paymentSourceId)?.name ||
+            x.paymentSourceId,
+          receipt: String(x.totalReceipt),
+          payment: String(x.totalPayment),
+          closing: String(x.closingBalance),
+          diff: x.differenceAmount?.toString() ?? null,
+        })),
+      };
+    }
+    if (r.kind === "orders") {
+      const o = await this.db.order.findFirst({
+        where: { branchId, orderCode: ref },
+        select: { status: true, paymentStatus: true, finalAmount: true },
+      });
+      check(o, "Không tìm thấy đơn tại chi nhánh.");
+      return {
+        title: "Đơn " + ref,
+        detail: [
+          o.status,
+          o.paymentStatus,
+          Number(o.finalAmount).toLocaleString("vi-VN") + " đ",
+        ].join(" · "),
+      };
+    }
+    check(r.kind === "stock");
+    const t = await this.db.stockTransfer.findFirst({
+      where: {
+        transferCode: ref,
+        OR: [{ fromBranchId: branchId }, { toBranchId: branchId }],
+      },
+      select: { id: true, fromBranchId: true, toBranchId: true, status: true },
+    });
+    check(t, "Không tìm thấy phiếu tại chi nhánh.");
+    return {
+      title: "Phiếu " + ref,
+      detail: t.fromBranchId + " → " + t.toBranchId + " · " + t.status,
+      transfer: t.id,
+    };
+  }
+  private async save(data: Prisma.InternalPostUncheckedCreateInput) {
+    const { roomId, author, nonce } = data;
+    const p = await this.db.$transaction(async (tx) => {
+      // Serialize writes before allocating the receipt cursor.
+      const room = await tx.internalRoom.update({
+        where: { id: roomId },
+        data: { revision: { increment: 1 } },
+      });
+      if (["group", "dm"].includes(room.kind))
+        requireAccess(room.members.includes(author));
+      return tx.internalPost.upsert({
+        where: { roomId_author_nonce: { roomId, author, nonce } },
+        create: data,
+        update: {},
+      });
+    });
+    this.updates.next(roomId);
+    return p;
+  }
+  @Post(":id/posts")
+  @UseInterceptors(
+    FileInterceptor("file", {
+      limits: {
+        fileSize: 25 * 1024 * 1024,
+        fields: 12,
+        fieldSize: 40000,
+        files: 1,
+      },
+    }),
+  )
+  async send(
+    @Req() req: any,
+    @Param("id") roomId: string,
+    @Body() b: any,
+    @UploadedFile() file?: any,
+  ) {
+    const u = req.user,
+      r = await this.room(u, roomId);
+    requireAccess(
+      can(u, "internal_chat.send") && (r.kind !== "notice" || admin(u)),
+    );
+    const nonce = pick(b?.nonce),
+      body = pick(b?.body),
+      ref = pick(b?.ref),
+      assignee = pick(b?.assignee) || null;
+    check(
+      /^[a-zA-Z0-9-]{10,80}$/.test(nonce) &&
+        body.length <= 6000 &&
+        (body || ref || file),
+    );
+    const reply = b.reply ? postId(b.reply) : null;
+    if (reply)
+      check(await this.db.internalPost.count({ where: { roomId, id: reply } }));
+    const due = assignee ? new Date(pick(b.due)) : null;
+    if (assignee) {
+      requireAccess(can(u, "internal_chat.assign"));
+      check(
+        body && due && Number.isFinite(+due),
+        "Nhập nội dung và hạn hoàn thành.",
+      );
+      const target = await this.db.staffUser.findFirst({
+        where: { id: assignee, isActive: true },
+        select: { id: true, roles: true, role: true, branchPermissions: true },
+      });
+      check(target, "Tài khoản không hoạt động.");
+      const candidates = admin(target)
+        ? [""]
+        : target.branchPermissions.map((p) => p.branchId);
+      let valid = false;
+      for (const activeBranchId of candidates) {
+        const person = { ...target, activeBranchId };
+        if (
+          !admin(person) &&
+          !(await this.db.branch.count({
+            where: { id: activeBranchId, isActive: true },
+          }))
+        )
+          continue;
+        if (!can(person, "menu.internal_chat")) continue;
+        if (allowed(await this.scope(person), r)) {
+          valid = true;
+          break;
+        }
+      }
+      check(valid, "Người nhận chưa có quyền vào kênh này.");
+    }
+    const card = ref ? await this.snapshot(r, ref) : undefined;
+    const attachment = file ? await this.files.put(file) : null;
+    try {
+      const p = await this.save({
+        roomId,
+        author: u.id,
+        name: u.name,
+        nonce,
+        body: body || card?.title || attachment?.filename || "",
+        reply,
+        assignee,
+        due,
+        ...attachment,
+        ...(card ? { card: JSON.parse(JSON.stringify(card)) } : {}),
+      });
+      if (attachment && p.fileKey !== attachment.fileKey)
+        await this.files.remove(attachment.fileKey).catch(() => {});
+      return clean(p);
+    } catch (e) {
+      if (attachment)
+        await this.files.remove(attachment.fileKey).catch(() => {});
+      throw e;
+    }
+  }
+  @Get(":id/file/:pid") async download(
+    @Req() req: any,
+    @Param("id") roomId: string,
+    @Param("pid") pid: string,
+  ) {
+    await this.room(req.user, roomId);
+    const p = await this.db.internalPost.findFirst({
+      where: { roomId, id: postId(pid) },
+    });
+    check(p?.fileKey);
+    return { url: await this.files.url(p.fileKey) };
+  }
+  @Post(":id/change") async change(
+    @Req() req: any,
+    @Param("id") roomId: string,
+    @Body() b: any,
+  ) {
+    const u = req.user;
+    await this.room(u, roomId);
+    const p = await this.db.internalPost.findFirst({
+      where: { roomId, id: postId(b.id) },
+    });
+    check(p && typeof b.value === "boolean");
+    if (b.action === "pin")
+      requireAccess(
+        admin(u) || (p.author === u.id && can(u, "internal_chat.send")),
+      );
+    else
+      requireAccess(
+        b.action === "done" &&
+          p.assignee &&
+          (admin(u) || [p.assignee, p.author].includes(u.id)),
+      );
+    await this.db.$transaction([
+      this.db.internalPost.update({
+        where: { id: p.id },
+        data: b.action === "pin" ? { pinned: b.value } : { done: b.value },
+      }),
+      this.db.internalRoom.update({
+        where: { id: roomId },
+        data: { revision: { increment: 1 } },
+      }),
+    ]);
+    this.updates.next(roomId);
+    return { ok: true };
+  }
+  @Interval(60000) async report() {
+    if (process.env.CHAT_AUTO_REPORT !== "true") return;
+    const now = new Date(Date.now() + 7 * 3600000);
+    if (now.getUTCHours() < 22) return;
+    const day = now.toISOString().slice(0, 10);
+    for (const r of await this.db.internalRoom.findMany({
+      where: { kind: "finance", branch: { isActive: true } },
+    })) {
+      const nonce = "daily-" + day,
+        author = "system:chat";
+      if (
+        await this.db.internalPost.findFirst({
+          where: { roomId: r.id, author, nonce },
+        })
+      )
+        continue;
+      try {
+        const card = await this.snapshot(r, day);
+        await this.save({
+          roomId: r.id,
+          author,
+          name: "The 1970 · Hệ thống",
+          nonce,
+          body: card.title,
+          card: JSON.parse(JSON.stringify(card)),
+        });
+      } catch (e) {
+        if (!(e instanceof BadRequestException)) throw e;
+      }
+    }
+  }
+}
+@Module({
+  imports: [AuthModule],
+  controllers: [ChatController],
+  providers: [ChatStorage],
+})
+export class InternalChatModule {}

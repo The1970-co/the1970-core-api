@@ -7,6 +7,7 @@ import { actualStatus, LEASE_MS, MusicRule, nextIndex, selectRule, validTime } f
 const MAX_BYTES=1024*1024*1024;
 const DEVICE_ONLINE_MS=65_000;
 const OWN_PLAYLIST='system:own';
+const OWN_NAME='Nhạc của tôi';
 const SINGLE_PREFIX='system:track:';
 const isSystem=(id:string)=>id.startsWith('system:');
 const deviceKeyPattern=/^[a-f0-9]{64}$/;
@@ -45,7 +46,7 @@ export class MusicService {
     for(const b of branches){const s=b.musicStore; if(s?.effectivePlaylistId)pids.add(s.effectivePlaylistId); if(s?.manualPlaylistId)pids.add(s.manualPlaylistId); if(s?.actualTrackId)tids.add(s.actualTrackId);}
     const [pls,ts]=await Promise.all([this.db.musicPlaylist.findMany({where:{id:{in:[...pids]}},select:{id:true,name:true}}),this.db.musicTrack.findMany({where:{id:{in:[...tids]}},select:{id:true,title:true,artist:true,duration:true}})]);
     const pm=new Map(pls.map(p=>[p.id,p.name]));
-    pm.set(OWN_PLAYLIST,'Nhạc của tôi');
+    if(!pm.has(OWN_PLAYLIST))pm.set(OWN_PLAYLIST,OWN_NAME);
     for(const id of pids)if(id.startsWith(SINGLE_PREFIX))pm.set(id,'Phát một bài');
     const tm=new Map(ts.map(t=>[t.id,t]));
     return branches.filter(b=>(isAdmin&&all)||b.musicStore?.enabled).map(b=>{
@@ -136,10 +137,32 @@ export class MusicService {
     ]);
     // Smart playlist is derived from the library, not a duplicate of the audio
     // files or a snapshot that requires backfill. Stable ID works in schedules.
-    return [{id:OWN_PLAYLIST,name:'Nhạc của tôi',description:'Tự động cập nhật nhạc riêng đã tải lên',shuffle:true,kind:'OWN',items:own.map((track,position)=>({id:OWN_PLAYLIST+':'+track.id,trackId:track.id,position,track}))},...saved];
+    const ownMeta=saved.find(p=>p.id===OWN_PLAYLIST);
+    return [{id:OWN_PLAYLIST,name:ownMeta?.name||OWN_NAME,description:'Tự động cập nhật nhạc riêng đã tải lên',shuffle:true,kind:'OWN',items:own.map((track,position)=>({id:OWN_PLAYLIST+':'+track.id,trackId:track.id,position,track}))},...saved.filter(p=>p.id!==OWN_PLAYLIST)];
   }
   async savePlaylist(u:any,b:any,id?:string){
-    this.requireAdmin(u);if(id&&isSystem(id))throw new BadRequestException('Playlist tự động không sửa trực tiếp.');const name=clean(b?.name,100);
+    this.requireAdmin(u);
+    // A name-only PATCH changes metadata only. In particular, do not recreate
+    // playlist items, touch MusicStore revisions, or restart active playback.
+    if(id&&b&&Object.keys(b).length===1&&Object.hasOwn(b,'name')){
+      const name=typeof b.name==='string'?b.name.trim():'';
+      if(!name||name.length>100)throw new BadRequestException('Tên playlist phải từ 1 đến 100 ký tự.');
+      if(isSystem(id)&&id!==OWN_PLAYLIST)throw new BadRequestException('Không thể đổi tên nguồn phát hệ thống này.');
+      try{
+        const data={name};
+        // Persist only the label of the synthetic OWN playlist. Its ID and
+        // automatically derived READY tracks remain unchanged.
+        return id===OWN_PLAYLIST
+          ?await this.db.musicPlaylist.upsert({where:{id},create:{id,name,shuffle:true},update:data,select:{id:true,name:true}})
+          :await this.db.musicPlaylist.update({where:{id},data,select:{id:true,name:true}});
+      }catch(e:any){
+        if(e?.code==='P2002')throw new ConflictException('Tên playlist đã tồn tại.');
+        if(e?.code==='P2025')throw new NotFoundException('Playlist không tồn tại.');
+        throw e;
+      }
+    }
+    if(id&&isSystem(id))throw new BadRequestException('Playlist tự động chỉ cho đổi tên.');
+    const name=clean(b?.name,100);
     if(!name||!Array.isArray(b?.trackIds)||b.trackIds.length>2000||b.trackIds.some((x:any)=>typeof x!=='string'))throw new BadRequestException('Playlist không hợp lệ.');
     const ids:string[]=[...new Set<string>(b.trackIds)];
     const n=await this.db.musicTrack.count({where:{id:{in:ids},status:{in:['READY','HIDDEN']}}});
@@ -450,7 +473,8 @@ export class MusicService {
       const ids=allowed.filter(pid=>!isSystem(pid));
       const saved=ids.length?await this.db.musicPlaylist.findMany({where:{id:{in:ids},items:{some:{track:{status:'READY'}}}},select:{id:true,name:true},orderBy:{name:'asc'}}):[];
       const own=allowed.includes(OWN_PLAYLIST)&&await this.db.musicTrack.count({where:{source:'OWN',status:'READY'}})>0;
-      return {playlists:[...(own?[{id:OWN_PLAYLIST,name:'Nhạc của tôi'}]:[]),...saved]};
+      const ownMeta=own?await this.db.musicPlaylist.findUnique({where:{id:OWN_PLAYLIST},select:{name:true}}):null;
+      return {playlists:[...(own?[{id:OWN_PLAYLIST,name:ownMeta?.name||OWN_NAME}]:[]),...saved]};
     }
     const data:any={revision:{increment:1}};
     if(action==='PAUSE'){

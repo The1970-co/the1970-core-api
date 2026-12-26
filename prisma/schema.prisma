@@ -606,6 +606,7 @@ model StaffBranchPermission {
 }
 
 model Branch {
+  internalRooms InternalRoom[]
   musicStore MusicStore?
   musicDevices MusicDevice[]
   id                 String              @id
@@ -4448,4 +4449,48 @@ model MusicDevice {
 
   @@index([branchId, lastSeenAt])
   @@index([sessionId])
+}
+
+model InternalRoom {
+  id String @id @default(cuid())
+  key String @unique
+  kind String
+  title String
+  branchId String?
+  branch Branch? @relation(fields:[branchId], references:[id], onUpdate:Cascade, onDelete:Restrict)
+  departmentId String?
+  members String[] @default([])
+  revision Int @default(0)
+  messages InternalPost[]
+  reads InternalRead[]
+  @@unique([branchId,kind])
+}
+
+model InternalPost {
+  id Int @id @default(autoincrement())
+  roomId String
+  room InternalRoom @relation(fields:[roomId],references:[id],onDelete:Cascade)
+  author String
+  name String
+  nonce String
+  body String
+  reply Int?
+  pinned Boolean @default(false)
+  fileKey String?
+  filename String?
+  card Json?
+  assignee String?
+  due DateTime?
+  done Boolean @default(false)
+  created DateTime @default(now())
+  @@unique([roomId,author,nonce])
+  @@index([roomId,id])
+}
+
+model InternalRead {
+  roomId String
+  room InternalRoom @relation(fields:[roomId],references:[id],onDelete:Cascade)
+  staffId String
+  last Int
+  @@id([roomId,staffId])
 }
