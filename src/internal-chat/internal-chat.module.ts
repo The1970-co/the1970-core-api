@@ -315,15 +315,19 @@ export class ChatController {
       }),
     ]);
     const page = items.slice(0, 40).reverse();
-    const quotes = await this.db.internalPost.findMany({
-      where: { roomId: r.id, id: { in: page.map((p) => p.reply || 0) } },
-      select: { id: true, body: true, name: true },
-    });
+    const replies = page.flatMap((p) => (p.reply ? [p.reply] : []));
+    const quotes: { id: number; body: string; name: string }[] = replies.length
+      ? await this.db.internalPost.findMany({
+          where: { roomId: r.id, id: { in: replies } },
+          select: { id: true, body: true, name: true },
+        })
+      : [];
     return {
       more: items.length > 40,
       receipts: reads,
       items: page.map((p) => ({
         ...clean(p),
+        ...(p.author === req.user.id ? { clientNonce: p.nonce } : {}),
         quote: quotes.find((x) => x.id === p.reply),
         seen: reads.filter((x) => x.last >= p.id).length,
       })),
@@ -424,11 +428,15 @@ export class ChatController {
       });
       if (["group", "dm"].includes(room.kind))
         requireAccess(room.members.includes(author));
-      const existing = await tx.internalPost.findUnique({
+      const [inserted] = await tx.internalPost.createManyAndReturn({
+        data: [data],
+        skipDuplicates: true,
+      });
+      if (inserted) return { p: inserted, created: true };
+      const existing = await tx.internalPost.findUniqueOrThrow({
         where: { roomId_author_nonce: { roomId, author, nonce } },
       });
-      if (existing) return { p: existing, created: false };
-      return { p: await tx.internalPost.create({ data }), created: true };
+      return { p: existing, created: false };
     });
     if (created) this.push.dispatch(p);
     this.updates.next(roomId);
@@ -456,6 +464,8 @@ export class ChatController {
     requireAccess(
       can(u, "internal_chat.send") && (r.kind !== "notice" || admin(u)),
     );
+    if (b?.expectedAuthor !== undefined)
+      requireAccess(b.expectedAuthor === u.id);
     const nonce = pick(b?.nonce),
       body = pick(b?.body),
       ref = pick(b?.ref),
