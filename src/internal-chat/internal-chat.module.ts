@@ -21,6 +21,8 @@ import { randomUUID } from "node:crypto";
 import { PrismaService } from "../prisma/prisma.service";
 import { JwtGuard } from "../auth/jwt.guard";
 import { AuthModule } from "../auth/auth.module";
+import { MobilePushModule } from "../mobile-push/mobile-push.module";
+import { ChatPushService } from "./chat-push.service";
 import { ChatStorage } from "./storage";
 import { admin, allowed, can } from "./policy";
 import type { InternalRoom, Prisma } from "@prisma/client";
@@ -53,6 +55,7 @@ export class ChatController {
   constructor(
     private db: PrismaService,
     private files: ChatStorage,
+    private push: ChatPushService,
   ) {}
   private typing = new Subject<{ room: string; actor: string }>();
   private updates = new Subject<string>();
@@ -152,15 +155,16 @@ export class ChatController {
         n: number;
         preview: string | null;
         sender: string | null;
+        lastAuthor: string | null;
         at: Date | null;
         lastId: number | null;
         cursor: number | null;
       }[]
     >`SELECT h.id "roomId",r.last cursor,
     (SELECT count(*)::int FROM "InternalPost" m WHERE m."roomId"=h.id AND m.id>coalesce(r.last,0) AND m.author<>${u.id}) n,
-    p.preview,p.sender,p."at",p."lastId"
+    p.preview,p."lastAuthor",p.sender,p."at",p."lastId"
     FROM "InternalRoom" h LEFT JOIN "InternalRead" r ON r."roomId"=h.id AND r."staffId"=${u.id}
-    LEFT JOIN LATERAL (SELECT left(body,96) preview, CASE WHEN author=${u.id} THEN 'Bạn' ELSE name END sender,
+    LEFT JOIN LATERAL (SELECT author "lastAuthor",left(body,96) preview, CASE WHEN author=${u.id} THEN 'Bạn' ELSE name END sender,
       created AS "at",id "lastId" FROM "InternalPost" WHERE "roomId"=h.id ORDER BY id DESC LIMIT 1) p ON true
     WHERE h.id=ANY(${ids}::text[])`;
     return {
@@ -190,6 +194,7 @@ export class ChatController {
             : null,
           preview: info?.preview,
           sender: info?.sender,
+          lastAuthor: info?.lastAuthor,
           at: info?.at,
           lastId: info?.lastId,
           cursor: info?.cursor,
@@ -411,7 +416,7 @@ export class ChatController {
   }
   private async save(data: Prisma.InternalPostUncheckedCreateInput) {
     const { roomId, author, nonce } = data;
-    const p = await this.db.$transaction(async (tx) => {
+    const { p, created } = await this.db.$transaction(async (tx) => {
       // Serialize writes before allocating the receipt cursor.
       const room = await tx.internalRoom.update({
         where: { id: roomId },
@@ -419,12 +424,13 @@ export class ChatController {
       });
       if (["group", "dm"].includes(room.kind))
         requireAccess(room.members.includes(author));
-      return tx.internalPost.upsert({
+      const existing = await tx.internalPost.findUnique({
         where: { roomId_author_nonce: { roomId, author, nonce } },
-        create: data,
-        update: {},
       });
+      if (existing) return { p: existing, created: false };
+      return { p: await tx.internalPost.create({ data }), created: true };
     });
+    if (created) this.push.dispatch(p);
     this.updates.next(roomId);
     return p;
   }
@@ -654,8 +660,8 @@ export class ChatController {
   }
 }
 @Module({
-  imports: [AuthModule],
+  imports: [AuthModule, MobilePushModule],
   controllers: [ChatController],
-  providers: [ChatStorage],
+  providers: [ChatStorage, ChatPushService],
 })
 export class InternalChatModule {}

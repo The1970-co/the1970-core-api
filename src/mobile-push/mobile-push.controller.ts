@@ -1,3 +1,4 @@
+import { chatDevice } from "../internal-chat/chat-push.service";
 import { Body, Controller, Post, Req, UseGuards } from "@nestjs/common";
 import { Request } from "express";
 import { JwtGuard } from "../auth/jwt.guard";
@@ -19,7 +20,16 @@ export class MobilePushController {
       platform: body.platform || "ios",
       provider: body.provider || "apns",
       token: body.token,
-      deviceId: body.deviceId || null,
+      deviceId:
+        body.chatVersion === 3 && user.sessionId
+          ? chatDevice(
+              user.sessionId,
+              user.activeBranchId || user.branchId || "",
+            )
+          : typeof body.deviceId === "string" &&
+              !body.deviceId.startsWith("chat3:")
+            ? body.deviceId || null
+            : null,
       appVersion: body.appVersion || null,
     });
   }
