@@ -1,3 +1,4 @@
+import { shiftCard, shiftTotals, validatePhoto } from "./shift-report";
 import {
   Module,
   Controller,
@@ -442,6 +443,16 @@ export class ChatController {
     this.updates.next(roomId);
     return p;
   }
+  @Get(":id/shift-totals")
+  async totals(@Req() req: any, @Param("id") id: string, @Query() q: any) {
+    const room = await this.room(req.user, id);
+    requireAccess(
+      room.kind === "finance" &&
+        room.branchId &&
+        can(req.user, "internal_chat.send"),
+    );
+    return shiftTotals(this.db, room.branchId!, q);
+  }
   @Post(":id/posts")
   @UseInterceptors(
     FileInterceptor("file", {
@@ -466,6 +477,12 @@ export class ChatController {
     );
     if (b?.expectedAuthor !== undefined)
       requireAccess(b.expectedAuthor === u.id);
+    const shift = b?.shiftReport !== undefined;
+    if (shift) {
+      requireAccess(r.kind === "finance" && r.branchId);
+      check(!b.reply && !b.ref && !b.assignee && !b.body);
+      validatePhoto(file);
+    }
     const nonce = pick(b?.nonce),
       body = pick(b?.body),
       ref = pick(b?.ref),
@@ -473,7 +490,7 @@ export class ChatController {
     check(
       /^[a-zA-Z0-9-]{10,80}$/.test(nonce) &&
         body.length <= 6000 &&
-        (body || ref || file),
+        (body || ref || file || shift),
     );
     const reply = b.reply ? postId(b.reply) : null;
     if (reply)
@@ -511,7 +528,18 @@ export class ChatController {
       }
       check(valid, "Người nhận chưa có quyền vào kênh này.");
     }
-    const card = ref ? await this.snapshot(r, ref) : undefined;
+    if (shift) {
+      // A retry must return the original snapshot even after later sales.
+      const saved = await this.db.internalPost.findUnique({
+        where: { roomId_author_nonce: { roomId, author: u.id, nonce } },
+      });
+      if (saved) return clean(saved);
+    }
+    const card = shift
+      ? await shiftCard(this.db, r.branchId!, b.shiftReport)
+      : ref
+        ? await this.snapshot(r, ref)
+        : undefined;
     const attachment = file ? await this.files.put(file) : null;
     try {
       const p = await this.save({
