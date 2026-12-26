@@ -37,7 +37,11 @@ const labels: Record<string, string> = {
   stock: "Chuyển kho",
 };
 const pick = (v: unknown) => (typeof v === "string" ? v.trim() : "");
-const clean = ({ fileKey, nonce, ...p }: any) => p;
+// Keep business snapshots separate from user interactions in the existing JSON column.
+function clean({ fileKey, nonce, card, ...p }: any) {
+  const { chatV2, ...snapshot } = card || {};
+  return { ...p, card: snapshot.title ? snapshot : null, meta: chatV2 || {} };
+}
 const postId = (v: any) => {
   const n = Number(v);
   check(Number.isSafeInteger(n) && n > 0 && n <= 2147483647);
@@ -50,6 +54,7 @@ export class ChatController {
     private db: PrismaService,
     private files: ChatStorage,
   ) {}
+  private typing = new Subject<{ room: string; actor: string }>();
   private updates = new Subject<string>();
   private async scope(u: any) {
     requireAccess(can(u, "menu.internal_chat"));
@@ -142,14 +147,29 @@ export class ChatController {
     ]);
     const ids = rooms.map((r) => r.id);
     const counts = await this.db.$queryRaw<
-      { roomId: string; n: number }[]
-    >`SELECT p."roomId",count(*)::int n FROM "InternalPost" p LEFT JOIN "InternalRead" r ON r."roomId"=p."roomId" AND r."staffId"=${u.id} WHERE p."roomId"=ANY(${ids}::text[]) AND p.id>coalesce(r.last,0) AND p.author<>${u.id} GROUP BY p."roomId"`;
+      {
+        roomId: string;
+        n: number;
+        preview: string | null;
+        sender: string | null;
+        at: Date | null;
+        lastId: number | null;
+        cursor: number | null;
+      }[]
+    >`SELECT h.id "roomId",r.last cursor,
+    (SELECT count(*)::int FROM "InternalPost" m WHERE m."roomId"=h.id AND m.id>coalesce(r.last,0) AND m.author<>${u.id}) n,
+    p.preview,p.sender,p."at",p."lastId"
+    FROM "InternalRoom" h LEFT JOIN "InternalRead" r ON r."roomId"=h.id AND r."staffId"=${u.id}
+    LEFT JOIN LATERAL (SELECT left(body,96) preview, CASE WHEN author=${u.id} THEN 'Bạn' ELSE name END sender,
+      created AS "at",id "lastId" FROM "InternalPost" WHERE "roomId"=h.id ORDER BY id DESC LIMIT 1) p ON true
+    WHERE h.id=ANY(${ids}::text[])`;
     return {
       me: u.id,
       admin: admin(u),
       assign: can(u, "internal_chat.assign"),
       people,
       rooms: rooms.map((r) => {
+        const info = counts.find((c) => c.roomId === r.id);
         const title = r.branchId
           ? labels[r.kind] +
             " · " +
@@ -165,8 +185,16 @@ export class ChatController {
           kind: r.kind,
           title,
           revision: r.revision,
+          branch: r.branchId
+            ? u.branchRows.find((b: any) => b.id === r.branchId)?.name
+            : null,
+          preview: info?.preview,
+          sender: info?.sender,
+          at: info?.at,
+          lastId: info?.lastId,
+          cursor: info?.cursor,
           members: r.members,
-          unread: counts.find((c) => c.roomId === r.id)?.n || 0,
+          unread: info?.n || 0,
           send:
             can(u, "internal_chat.send") && (r.kind !== "notice" || admin(u)),
         };
@@ -178,10 +206,15 @@ export class ChatController {
     await this.init(u);
     const ids = new Set((await this.visible(u)).map((r) => r.id));
     return merge(
-      timer(0, 20000),
-      this.updates.pipe(filter((id) => ids.has(id) || id === "@" + u.id)),
+      this.typing.pipe(
+        filter((t) => t.actor !== u.id && ids.has(t.room)),
+        map((t) => ({ data: "typing:" + t.room })),
+      ),
+      merge(
+        timer(0, 45000),
+        this.updates.pipe(filter((id) => ids.has(id) || id === "@" + u.id)),
+      ).pipe(map(() => ({ data: "sync" }))),
     ).pipe(
-      map(() => ({ data: "sync" })),
       takeUntil(
         merge(
           timer(115000),
@@ -189,6 +222,18 @@ export class ChatController {
         ),
       ),
     );
+  }
+  @Post(":id/typing") async typingNow(
+    @Req() req: any,
+    @Param("id") id: string,
+  ) {
+    const r = await this.room(req.user, id);
+    requireAccess(
+      can(req.user, "internal_chat.send") &&
+        (r.kind !== "notice" || admin(req.user)),
+    );
+    this.typing.next({ room: id, actor: req.user.id });
+    return { ok: true };
   }
   @Post("rooms") async create(@Req() req: any, @Body() b: any) {
     const u = await this.scope(req.user);
@@ -246,6 +291,7 @@ export class ChatController {
       ...(pick(q.q)
         ? { body: { contains: pick(q.q).slice(0, 100), mode: "insensitive" } }
         : {}),
+      ...(q.mode === "files" ? { fileKey: { not: null } } : {}),
       ...(q.mode === "pin"
         ? { pinned: true }
         : q.mode === "task"
@@ -260,7 +306,7 @@ export class ChatController {
       }),
       this.db.internalRead.findMany({
         where: { roomId: id, staffId: { not: req.user.id } },
-        select: { last: true },
+        select: { last: true, staffId: true },
       }),
     ]);
     const page = items.slice(0, 40).reverse();
@@ -270,6 +316,7 @@ export class ChatController {
     });
     return {
       more: items.length > 40,
+      receipts: reads,
       items: page.map((p) => ({
         ...clean(p),
         quote: quotes.find((x) => x.id === p.reply),
@@ -476,13 +523,16 @@ export class ChatController {
     @Req() req: any,
     @Param("id") roomId: string,
     @Param("pid") pid: string,
+    @Query("view") view?: string,
   ) {
     await this.room(req.user, roomId);
     const p = await this.db.internalPost.findFirst({
       where: { roomId, id: postId(pid) },
     });
     check(p?.fileKey);
-    return { url: await this.files.url(p.fileKey) };
+    return {
+      url: await this.files.url(p.fileKey, view === "1" ? p.filename : null),
+    };
   }
   @Post(":id/change") async change(
     @Req() req: any,
@@ -491,32 +541,85 @@ export class ChatController {
   ) {
     const u = req.user;
     await this.room(u, roomId);
-    const p = await this.db.internalPost.findFirst({
-      where: { roomId, id: postId(b.id) },
-    });
-    check(p && typeof b.value === "boolean");
-    if (b.action === "pin")
-      requireAccess(
-        admin(u) || (p.author === u.id && can(u, "internal_chat.send")),
-      );
-    else
-      requireAccess(
-        b.action === "done" &&
-          p.assignee &&
-          (admin(u) || [p.assignee, p.author].includes(u.id)),
-      );
-    await this.db.$transaction([
-      this.db.internalPost.update({
-        where: { id: p.id },
-        data: b.action === "pin" ? { pinned: b.value } : { done: b.value },
-      }),
-      this.db.internalRoom.update({
+    const id = postId(b?.id);
+    const result = await this.db.$transaction(async (tx) => {
+      // One lock order for message writes, reactions and membership changes.
+      const r = await tx.internalRoom.update({
         where: { id: roomId },
         data: { revision: { increment: 1 } },
-      }),
-    ]);
+      });
+      if (["dm", "group"].includes(r.kind))
+        requireAccess(r.members.includes(u.id));
+      const p = await tx.internalPost.findFirst({ where: { id, roomId } });
+      check(p);
+      const card: any = { ...((p.card as any) || {}) },
+        meta = card.chatV2 || {};
+      check(!meta.removed, "Tin đã thu hồi.");
+      const own = p.author === u.id,
+        send = can(u, "internal_chat.send");
+      const data: Prisma.InternalPostUpdateInput = {};
+      switch (b.action) {
+        case "pin":
+          requireAccess(admin(u) || (own && send));
+          check(typeof b.value === "boolean");
+          data.pinned = b.value;
+          break;
+        case "done":
+          requireAccess(
+            p.assignee && (admin(u) || [p.assignee, p.author].includes(u.id)),
+          );
+          check(typeof b.value === "boolean");
+          data.done = b.value;
+          break;
+        case "ack":
+          requireAccess(r.kind === "notice");
+          meta.ack = Array.from(new Set([...(meta.ack || []), u.id]));
+          break;
+        case "react": {
+          requireAccess(send);
+          check(
+            ["❤️", "👍", "😆", "😮", "😢", "😡", "✅", "🔥"].includes(b.value),
+          );
+          const reactions = meta.reactions || {};
+          if (reactions[u.id] === b.value) delete reactions[u.id];
+          else reactions[u.id] = b.value;
+          meta.reactions = reactions;
+          break;
+        }
+        case "edit":
+        case "recall": {
+          requireAccess(
+            own &&
+              send &&
+              !card.title &&
+              !p.assignee &&
+              !p.fileKey &&
+              r.kind !== "notice" &&
+              Date.now() - p.created.getTime() <= 900000,
+          );
+          if (b.action === "edit") {
+            const text = pick(b.value);
+            check(text && text.length <= 6000);
+            data.body = text;
+            meta.edited = true;
+          } else {
+            data.body = "Tin nhắn đã được thu hồi";
+            data.reply = null;
+            data.pinned = false;
+            meta.removed = true;
+            delete meta.reactions;
+          }
+          break;
+        }
+        default:
+          throw new BadRequestException("Thao tác không hợp lệ.");
+      }
+      if (!["done", "pin"].includes(b.action))
+        data.card = { ...card, chatV2: meta };
+      return clean(await tx.internalPost.update({ where: { id }, data }));
+    });
     this.updates.next(roomId);
-    return { ok: true };
+    return result;
   }
   @Interval(60000) async report() {
     if (process.env.CHAT_AUTO_REPORT !== "true") return;

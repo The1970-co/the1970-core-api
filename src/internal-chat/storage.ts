@@ -68,10 +68,33 @@ export class ChatStorage {
     const { s, Bucket } = this.config();
     await s.send(new DeleteObjectCommand({ Bucket, Key }));
   }
-  url(Key: string) {
+  url(Key: string, filename?: string | null) {
+    const types: Record<string, string> = {
+      jpg: "image/jpeg",
+      jpeg: "image/jpeg",
+      png: "image/png",
+      webp: "image/webp",
+      mp3: "audio/mpeg",
+      m4a: "audio/mp4",
+      webm: "audio/webm",
+      mp4: "video/mp4",
+    };
+    const ext = filename?.split(".").pop()?.toLowerCase() || "";
+    const mime = Object.hasOwn(types, ext) ? types[ext] : null;
+
     const { s, Bucket } = this.config();
-    return getSignedUrl(s, new GetObjectCommand({ Bucket, Key }), {
-      expiresIn: 60,
-    });
+    return getSignedUrl(
+      s,
+      new GetObjectCommand({
+        Bucket,
+        Key,
+        ...(mime
+          ? { ResponseContentType: mime, ResponseContentDisposition: "inline" }
+          : {}),
+      }),
+      {
+        expiresIn: mime ? 600 : 60,
+      },
+    );
   }
 }

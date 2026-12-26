@@ -10,6 +10,12 @@ import * as XLSX from "xlsx";
 import { CreateStocktakeSessionDto } from "./dto/create-stocktake-session.dto";
 import { JoinStocktakeSessionDto } from "./dto/join-stocktake-session.dto";
 import { ScanStocktakeDto } from "./dto/scan-stocktake.dto";
+import {
+  ensureStocktakeSnapshotV1,
+  hasStocktakeSnapshot,
+  isSnapshotClosed,
+  summaryFromStoredStocktakeResultV1,
+} from "./stocktake-snapshot-v1";
 
 @Injectable()
 export class StocktakeSessionService {
@@ -99,47 +105,12 @@ export class StocktakeSessionService {
     );
   }
 
-  private async createSnapshotForSession(sessionId: string, branchId: string) {
-    const existing = await this.prisma.stocktakeSnapshot.count({
-      where: { sessionId },
-    });
-
-    if (existing > 0) {
-      return { created: 0, skipped: existing };
-    }
-
-        const sessionForSnapshot = await this.prisma.stocktakeSession.findUnique({
-      where: { id: sessionId },
-      select: { branchId: true },
-    });
-if (!branchId) {
-      throw new Error('Phiên kiểm chưa có chi nhánh, không thể tạo snapshot kiểm kho.');
-    }
-
-const inventoryItems = await this.prisma.inventoryItem.findMany({
-      where: { branchId },
-      select: {
-        variantId: true,
-        branchId: true,
-        availableQty: true,
-      },
-    });
-
-    if (!inventoryItems.length) {
-      return { created: 0, skipped: 0 };
-    }
-
-    await this.prisma.stocktakeSnapshot.createMany({
-      data: inventoryItems.map((item) => ({
-        sessionId,
-        branchId: item.branchId,
-        variantId: item.variantId,
-        snapshotQty: Number(item.availableQty || 0),
-      })),
-      skipDuplicates: true,
-    });
-
-    return { created: inventoryItems.length, skipped: 0 };
+  private async createSnapshotForSession(session: {
+    id: string; branchId: string; status: string; snapshotPurgedAt?: Date | null;
+  }) {
+    const outcome = await ensureStocktakeSnapshotV1(this.prisma, session);
+    if (outcome === "missing") throw new NotFoundException("Không tìm thấy phiên kiểm kho.");
+    if (outcome === "closed") throw new BadRequestException("Phiên kiểm kho đã kết thúc.");
   }
 
   private async updateRealtimeCount(input: {
@@ -792,10 +763,14 @@ const inventoryItems = await this.prisma.inventoryItem.findMany({
       throw new NotFoundException("Không tìm thấy phiên kiểm kho.");
     }
 
-    await this.createSnapshotForSession(id, session.branchId);
+    if (isSnapshotClosed(session)) {
+      throw new BadRequestException("Phiên kiểm kho đã kết thúc.");
+    }
+
+    await this.createSnapshotForSession(session);
 
     return this.prisma.stocktakeSession.update({
-      where: { id },
+      where: { id, status: { notIn: ["FINISHED", "APPLIED", "CANCELLED"] }, snapshotPurgedAt: null },
       data: {
         status: "IN_PROGRESS",
         startedAt: session.startedAt || new Date(),
@@ -859,14 +834,14 @@ const inventoryItems = await this.prisma.inventoryItem.findMany({
       throw new NotFoundException("Không tìm thấy phiên kiểm kho.");
     }
 
-    if (this.isClosed(session.status)) {
+    if (isSnapshotClosed(session)) {
       throw new BadRequestException("Phiên kiểm kho đã kết thúc.");
     }
 
-    await this.createSnapshotForSession(id, session.branchId);
+    await this.createSnapshotForSession(session);
 
     return this.prisma.stocktakeSession.update({
-      where: { id },
+      where: { id, status: { notIn: ["FINISHED", "APPLIED", "CANCELLED"] }, snapshotPurgedAt: null },
       data: {
         status: "IN_PROGRESS",
         startedAt: session.startedAt || new Date(),
@@ -1062,7 +1037,7 @@ const inventoryItems = await this.prisma.inventoryItem.findMany({
       );
     }
 
-    if (this.isClosed(session.status)) {
+    if (isSnapshotClosed(session)) {
       throw new BadRequestException(
         "Phiên kiểm kho đã kết thúc, không thể scan thêm.",
       );
@@ -1070,7 +1045,7 @@ const inventoryItems = await this.prisma.inventoryItem.findMany({
 
     const sessionBranchId = session.branchId;
 
-    await this.createSnapshotForSession(dto.sessionId, sessionBranchId);
+    await this.createSnapshotForSession(session);
 
     const variant = await this.prisma.productVariant.findFirst({
       where: { sku: code },
@@ -1111,8 +1086,8 @@ const inventoryItems = await this.prisma.inventoryItem.findMany({
       status: variant ? "OK" : "NOT_FOUND",
     });
 
-    await this.prisma.stocktakeSession.update({
-      where: { id: dto.sessionId },
+    await this.prisma.stocktakeSession.updateMany({
+      where: { id: dto.sessionId, status: { notIn: ["FINISHED", "APPLIED", "CANCELLED"] }, snapshotPurgedAt: null },
       data: {
         status: "IN_PROGRESS",
         startedAt: session.startedAt || new Date(),
@@ -1185,7 +1160,7 @@ const inventoryItems = await this.prisma.inventoryItem.findMany({
 
   async getSessionSummary(sessionId: string, user?: any) {
     await this.ensureSessionAccess(sessionId, user);
-    const session = await this.prisma.stocktakeSession.findUnique({
+    let session = await this.prisma.stocktakeSession.findUnique({
       where: { id: sessionId },
     });
 
@@ -1193,7 +1168,50 @@ const inventoryItems = await this.prisma.inventoryItem.findMany({
       throw new NotFoundException("Không tìm thấy phiên kiểm kho.");
     }
 
-    await this.createSnapshotForSession(sessionId, session.branchId);
+    // Viewing an untouched draft must not copy the whole branch inventory.
+    // Preserve legacy draft sessions which already have scan/count data.
+    if (!isSnapshotClosed(session) && this.normalizeStatus(session.status) === "DRAFT" && !session.startedAt) {
+      const where = { sessionId, branchId: session.branchId };
+      const count = await this.prisma.stocktakeCount.findFirst({ where, select: { id: true } });
+      if (!count) {
+        const event = await this.prisma.stocktakeScanEvent.findFirst({ where, select: { id: true } });
+        if (!event) return [];
+      }
+    }
+
+    if (!isSnapshotClosed(session)) {
+      const outcome = await ensureStocktakeSnapshotV1(this.prisma, session);
+      if (outcome === "missing") throw new NotFoundException("Không tìm thấy phiên kiểm kho.");
+      if (outcome === "closed") {
+        // Session may have been applied while the request waited for the lock.
+        session = await this.prisma.stocktakeSession.findUnique({ where: { id: sessionId } });
+        if (!session) throw new NotFoundException("Không tìm thấy phiên kiểm kho.");
+      }
+    }
+
+    if (isSnapshotClosed(session)) {
+      const stored = await this.prisma.stocktakeResult.findUnique({
+        where: { sessionId },
+        include: { items: { orderBy: { lastScannedAt: "asc" } } },
+      });
+      if (stored) return summaryFromStoredStocktakeResultV1(stored.items);
+
+      // Old closed sessions with intact snapshots still follow the old formula.
+      // Never take today's inventory as their baseline. A purged or missing
+      // baseline with known SKUs and no saved result needs manual review.
+      const intact = !session.snapshotPurgedAt &&
+        await hasStocktakeSnapshot(this.prisma, sessionId, session.branchId);
+      if (!intact) {
+        const where = { sessionId, branchId: session.branchId, variantId: { not: null } };
+        const [count, event] = await Promise.all([
+          this.prisma.stocktakeCount.findFirst({ where, select: { id: true } }),
+          this.prisma.stocktakeScanEvent.findFirst({ where, select: { id: true } }),
+        ]);
+        if (count || event) {
+          throw new BadRequestException("Phiên kiểm kho cũ thiếu snapshot và kết quả đã lưu. Không thể tái tạo tồn đầu kỳ từ tồn hiện tại; cần kiểm tra dữ liệu gốc.");
+        }
+      }
+    }
 
     let counts = await this.prisma.stocktakeCount.findMany({
       where: { sessionId, branchId: session.branchId },
@@ -1239,8 +1257,10 @@ const inventoryItems = await this.prisma.inventoryItem.findMany({
         ? this.prisma.stocktakeSnapshot.findMany({
             where: {
               sessionId,
+              branchId: session.branchId,
               variantId: { in: variantIds },
             },
+            select: { variantId: true, snapshotQty: true },
           })
         : Promise.resolve([]),
       variantIds.length
@@ -1262,6 +1282,17 @@ const inventoryItems = await this.prisma.inventoryItem.findMany({
           })
         : Promise.resolve([]),
     ]);
+
+    // Fast-path existence can race with the normal apply transaction. If the
+    // known-SKU lookup suddenly finds no snapshots, re-read the session state
+    // before returning zeros; a completed apply now has a stored result.
+    if (variantIds.length && !snapshots.length && !session.snapshotPurgedAt &&
+        this.normalizeStatus(session.status) !== "APPLIED") {
+      const latest = await this.prisma.stocktakeSession.findUnique({ where: { id: sessionId } });
+      if (latest && (latest.snapshotPurgedAt || this.normalizeStatus(latest.status) === "APPLIED")) {
+        return this.getSessionSummary(sessionId, user);
+      }
+    }
 
     const snapshotMap = new Map<string, number>(
       snapshots.map(
@@ -2196,10 +2227,6 @@ const inventoryItems = await this.prisma.inventoryItem.findMany({
         }
 
         const storedResult = await this.persistStocktakeResult(tx, session, detail, beforeAfterMap);
-        const deletedSnapshots = await tx.stocktakeSnapshot.deleteMany({
-          where: { sessionId: session.id },
-        });
-
         const appliedAt = new Date();
         const updatedSession = await tx.stocktakeSession.update({
           where: { id: session.id },
@@ -2209,6 +2236,12 @@ const inventoryItems = await this.prisma.inventoryItem.findMany({
             appliedAt,
             snapshotPurgedAt: appliedAt,
           },
+        });
+
+        // Update the session row before the existing snapshot cleanup, so a
+        // concurrent initializer cannot insert after deletion but before APPLIED.
+        const deletedSnapshots = await tx.stocktakeSnapshot.deleteMany({
+          where: { sessionId: session.id },
         });
 
         return {
