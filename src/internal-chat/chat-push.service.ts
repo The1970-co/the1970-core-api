@@ -10,6 +10,11 @@ export function chatDevice(session: string, branch: string) {
     "chat3:" + createHash("sha256").update(session).digest("hex") + ":" + branch
   );
 }
+export function safeReason(reason: unknown) {
+  return typeof reason === "string" && /^[a-zA-Z_]{2,48}$/.test(reason)
+    ? reason
+    : "APNS_REJECTED";
+}
 @Injectable()
 export class ChatPushService {
   private log = new Logger("ChatPush");
@@ -43,7 +48,8 @@ export class ChatPushService {
       },
       select: { id: true, userId: true, staffId: true, deviceId: true },
     });
-    if (!devices.length) return;
+    if (!devices.length)
+      return this.log.debug("SKIP_NO_OTHER_REGISTERED_DEVICE post=" + id);
     const room = await this.db.internalRoom.findUnique({
       where: { id: roomId },
     });
@@ -61,7 +67,7 @@ export class ChatPushService {
         ),
       ),
     ];
-    if (!ids.length) return;
+    if (!ids.length) return this.log.debug("SKIP_NO_MEMBER_DEVICE post=" + id);
     const [staff, branches, department, reads] = await Promise.all([
       this.db.staffUser.findMany({
         where: { isActive: true, id: { in: ids } },
@@ -123,6 +129,10 @@ export class ChatPushService {
         room,
       );
     });
+    if (!targets.length)
+      this.log.debug(
+        "SKIP_READ_OR_SESSION_OR_ACCESS post=" + id + " read=" + reads.length,
+      );
     for (let i = 0; i < targets.length; i += 6) {
       await Promise.all(
         targets.slice(i, i + 6).map(async (t) => {
@@ -134,7 +144,14 @@ export class ChatPushService {
               { type: "internal_chat", roomId, messageId: id },
               t.id,
             );
-            if (!result.sent) this.log.warn("APNs rejected chat post " + id);
+            if (!result.sent)
+              this.log.warn(
+                "APNs " +
+                  safeReason(result.devices?.[0]?.reason) +
+                  " post=" +
+                  id,
+              );
+            else this.log.debug("ACCEPTED post=" + id);
           } catch {
             this.log.warn("Could not send chat post " + id);
           }
