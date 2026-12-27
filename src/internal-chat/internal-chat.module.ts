@@ -768,6 +768,9 @@ export class ChatController {
             card: { path: ["shiftReport", "confirmed"], equals: true },
           }
         : {}),
+      ...(q.mode === "gallery"
+        ? { fileKey: { not: null }, OR: media.slice(0, 4) }
+        : {}),
       ...(q.mode === "media" ? { fileKey: { not: null }, OR: media } : {}),
       ...(q.mode === "documents"
         ? { fileKey: { not: null }, NOT: { OR: media } }
@@ -834,6 +837,12 @@ export class ChatController {
               }
             : {}),
           ...clean(p),
+          ...(p.fileKey && /^album-[a-f0-9]{32}-[0-7]$/.test(p.nonce || "")
+            ? {
+                album: p.nonce!.slice(6, 38),
+                position: Number(p.nonce!.slice(-1)),
+              }
+            : {}),
           ...(p.author === req.user.id ? { clientNonce: p.nonce } : {}),
           quote: quotes.find((x) => x.id === p.reply),
           seen: reads.filter((x) => x.last >= p.id).length,

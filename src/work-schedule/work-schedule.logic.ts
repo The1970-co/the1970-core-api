@@ -3,7 +3,7 @@ export type Shift=typeof shifts[number];
 export type Assignment={day:number;branchId:string;staffId:string;shift:Shift;overtime:boolean;minutes:number};
 export type Capacity={min:number;max:number};
 export type Week={assignments:Assignment[];capacities:Record<string,Capacity>};
-export type Branch={id:string;name:string;isActive:boolean};
+export type Branch={id:string;name:string;isActive:boolean;defaultCapacity?:Capacity};
 export const emptyWeek=():Week=>({assignments:[],capacities:{}});
 export const norm=(s:string)=>s.normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/đ/gi,'d').toUpperCase().replace(/[^A-Z0-9]/g,'');
 export const isQO=(b:Branch)=>norm(b.id)==='QO'||norm(b.id).includes('QUOCOAI')||norm(b.name).includes('QUOCOAI')||norm(b.name)==='QO';
@@ -23,7 +23,13 @@ export const isMonday=(raw:unknown):raw is string=>{
  const d=new Date(raw+'T00:00:00Z');
  return Number.isFinite(d.getTime())&&d.getUTCDay()===1&&d.toISOString().slice(0,10)===raw;
 };
-export const cap=(w:Week,b:string)=>w.capacities[b]||{min:2,max:3};
+export function normalCapacity(b:Branch):Capacity{
+ const codes=[norm(b.id),norm(b.name)];
+ if(codes.some(x=>x==='CL'||x.includes('CHUALANG')))return {min:1,max:1};
+ if(codes.some(x=>['TH','XD'].includes(x)||x.includes('THAIHA')||x.includes('XADAN')))return {min:2,max:2};
+ return {min:2,max:3};
+}
+export const cap=(w:Week,b:Branch)=>w.capacities[b.id]||b.defaultCapacity||normalCapacity(b);
 export const key=(a:Assignment)=>JSON.stringify([a.day,a.branchId,a.staffId,a.shift,a.overtime]);
 export const readWeek=(raw:any):Week=>({assignments:Array.isArray(raw?.assignments)?raw.assignments:[],capacities:raw?.capacities&&typeof raw.capacities==='object'&&!Array.isArray(raw.capacities)?raw.capacities:{}});
 export const delta=(old:Assignment[],next:Assignment[])=>{
@@ -36,7 +42,7 @@ export function normalizeWeek(input:any,branches:Branch[]):Week{
  const raw=input.capacities??{};
  if(!raw||typeof raw!=='object'||Array.isArray(raw)||Object.keys(raw).length>branches.length)throw Error('Định biên không hợp lệ.');
  for(const [id,v] of Object.entries(raw) as [string,Capacity][]){
-  if(!map.has(id)||!v||!Number.isInteger(v.min)||!Number.isInteger(v.max)||v.min<2||v.max<2||v.min>v.max||v.max>5||(v.min===2&&v.max>3))throw Error('Định biên thường 2–3 hoặc Tết 3–5 người.');
+  if(!map.has(id)||!v||!Number.isInteger(v.min)||!Number.isInteger(v.max)||v.min<1||(v.min===1&&v.max!==1)||v.min>v.max||v.max>5||(v.min===2&&v.max>3))throw Error('Định biên thường 1, 2 hoặc 2–3 hoặc Tết 3–5 người.');
   capacities[id]={min:v.min,max:v.max};
  }
  const assignments:Assignment[]=input.assignments.map((x:any)=>{
@@ -59,7 +65,7 @@ export function validateChanges(old:Week,next:Week,branches:Branch[]){
  }
  for(const b of branches)for(let day=0;day<7;day++)for(const s of ['S','C','T'] as const){
   const r=range(b,s)!;const coverage=(w:Week)=>new Set(w.assignments.filter(a=>a.branchId===b.id&&a.day===day&&range(b,a.shift)&&overlaps(r,range(b,a.shift)!)).map(a=>a.staffId)).size;
-  const n=coverage(next),prev=coverage(old),limit=cap(next,b.id).max;
-  if(n>limit&&(n>prev||limit<cap(old,b.id).max))throw Error(b.name+' '+s+' ngày '+(day+1)+': tối đa '+limit+' người (Full tính vào sáng và chiều).');
+  const n=coverage(next),prev=coverage(old),limit=cap(next,b).max;
+  if(n>limit&&(n>prev||limit<cap(old,b).max))throw Error(b.name+' '+s+' ngày '+(day+1)+': tối đa '+limit+' người (Full tính vào sáng và chiều).');
  }
 }

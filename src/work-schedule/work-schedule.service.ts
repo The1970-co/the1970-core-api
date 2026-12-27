@@ -1,6 +1,6 @@
 import { Injectable, BadRequestException, ForbiddenException, ConflictException, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
-import { isMonday, locked, cutoff, readWeek, normalizeWeek, validateChanges, delta, Week, Assignment, Branch, key } from './work-schedule.logic';
+import { normalCapacity, isMonday, locked, cutoff, readWeek, normalizeWeek, validateChanges, delta, Week, Assignment, Branch, key } from './work-schedule.logic';
 const roles=(u:any)=>[u?.role,...(Array.isArray(u?.roles)?u.roles:[])].map(r=>String(r).toLowerCase().replace(/_/g,'-'));
 const idOf=(u:any)=>String(u?.id||u?.sub||'');
 const isManager=(r:string)=>['branch-manager','manager'].includes(r.toLowerCase().replace(/_/g,'-'));
@@ -66,7 +66,23 @@ export class WorkScheduleService {
   return {globalSelf,id,admin,managed,active,allow,personId:profile?.isActive?profile.id:null};
  }
  private canManage(c:Context,ids:string[]){return c.admin||(ids.length>0&&ids.every(id=>c.managed.includes(id)));}
- private async branches(db:any):Promise<Branch[]>{return db.branch.findMany({select:{id:true,name:true,isActive:true},orderBy:{name:'asc'}});}
+ private capacityKey='work_schedule.capacity.v1';
+ private async branches(db:any):Promise<Branch[]>{
+  const list:Branch[]=await db.branch.findMany({select:{id:true,name:true,isActive:true},orderBy:{name:'asc'}});
+  const saved=await db.systemSetting.findUnique({where:{key:this.capacityKey}});
+  return list.map(b=>({...b,defaultCapacity:saved?.value?.[b.id]??normalCapacity(b)}));
+ }
+ async setDefaults(u:any,body:any){
+  const c=await this.context(u);
+  if(!c.admin)throw new ForbiddenException();
+  const list=await this.branches(this.db);
+  const values=this.normalize({assignments:[],capacities:body?.capacities},list).capacities;
+  if(list.some(b=>b.isActive&&!values[b.id]))throw new BadRequestException('Thiếu cấu hình chi nhánh. Tải lại.');
+  const value=json(Object.fromEntries(list.map(b=>[b.id,values[b.id]||b.defaultCapacity])));
+  const key=this.capacityKey;
+  await this.db.systemSetting.upsert({where:{key},create:{key,value},update:{value}});
+  return {ok:true};
+ }
  private normalize(raw:any,branches:Branch[]):Week{try{return normalizeWeek(raw,branches);}catch(e:any){throw new BadRequestException(e.message);}}
  private validate(old:Week,next:Week,branches:Branch[]){try{validateChanges(old,next,branches);}catch(e:any){throw new BadRequestException(e.message);}}
  private checkRevision(row:any,revision:unknown){if(!Number.isInteger(revision)||revision!==(row?.revision||0))throw new ConflictException('Lịch đã thay đổi. Tải lại trước khi tiếp tục.');}
