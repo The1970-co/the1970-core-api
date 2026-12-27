@@ -18,6 +18,8 @@ import {
   UseGuards,
   ForbiddenException,
   BadRequestException,
+  HttpException,
+  ServiceUnavailableException,
   UseInterceptors,
   UploadedFile,
   Sse,
@@ -67,6 +69,7 @@ type Options = {
   pending?: Record<string, string>;
   muted?: string[];
 };
+const avatarKey = (id: string) => "chat.avatar.v1:" + id;
 const configKey = (room: string) => "chat.preferences.v1:" + room;
 @Controller("internal-chat")
 @UseGuards(JwtGuard)
@@ -187,7 +190,11 @@ export class ChatController {
       }),
     ]);
     const ids = rooms.filter((r) => !this.reportOnly(u, r)).map((r) => r.id);
-    const [settings, counts] = await Promise.all([
+    const [avatars, settings, counts] = await Promise.all([
+      this.db.systemSetting.findMany({
+        where: { key: { startsWith: "chat.avatar.v1:" } },
+        select: { key: true, updatedAt: true },
+      }),
       this.db.systemSetting.findMany({
         where: { key: { in: ids.map(configKey) } },
         select: { key: true, value: true },
@@ -211,12 +218,18 @@ export class ChatController {
       created AS "at",id "lastId" FROM "InternalPost" WHERE "roomId"=h.id AND body<>'' ORDER BY id DESC LIMIT 1) p ON true
     WHERE h.id=ANY(${ids}::text[])`,
     ]);
+    const versions = new Map(
+      avatars.map((x) => [x.key, x.updatedAt?.toISOString()]),
+    );
     const config = new Map(settings.map((x) => [x.key, x.value as Options]));
     return {
       me: u.id,
       admin: admin(u),
       assign: can(u, "internal_chat.assign"),
-      people,
+      people: people.map((p) => ({
+        ...p,
+        avatar: versions.get(avatarKey(p.id)),
+      })),
       rooms: rooms.map((r) => {
         const opt = config.get(configKey(r.id));
         const info = counts.find((c) => c.roomId === r.id);
@@ -293,7 +306,9 @@ export class ChatController {
       ),
       merge(
         timer(0, 45000),
-        this.updates.pipe(filter((id) => ids.has(id) || id === "@" + u.id)),
+        this.updates.pipe(
+          filter((id) => id === "!avatars" || ids.has(id) || id === "@" + u.id),
+        ),
       ).pipe(
         map((id) => ({
           data:
@@ -321,6 +336,59 @@ export class ChatController {
         (r.kind !== "notice" || admin(req.user)),
     );
     this.typing.next({ room: id, actor: req.user.id });
+    return { ok: true };
+  }
+  @Post("storage-check")
+  async storageCheck(@Req() req: any) {
+    requireAccess(admin(req.user));
+    return this.files.probe();
+  }
+  @Get("avatar/:staffId")
+  async avatar(@Req() req: any, @Param("staffId") id: string) {
+    await this.scope(req.user);
+    requireAccess(
+      await this.db.staffUser.count({ where: { id, isActive: true } }),
+    );
+    const row = await this.db.systemSetting.findUnique({
+      where: { key: avatarKey(id) },
+      select: { value: true },
+    });
+    return { jpeg: typeof row?.value === "string" ? row.value : null };
+  }
+  @Post("avatar")
+  @UseInterceptors(
+    FileInterceptor("file", {
+      limits: { files: 1, fileSize: 100000, fields: 3 },
+    }),
+  )
+  async changeAvatar(
+    @Req() req: any,
+    @Body() b: any,
+    @UploadedFile() file?: any,
+  ) {
+    const u = await this.scope(req.user);
+    requireAccess(b?.expectedAuthor === u.id);
+    const key = avatarKey(u.id);
+    if (b?.remove === "1" && !file) {
+      await this.db.systemSetting.deleteMany({ where: { key } });
+    } else {
+      const buf = file?.buffer;
+      check(
+        Buffer.isBuffer(buf) &&
+          buf.length >= 4 &&
+          buf.length <= 100000 &&
+          buf.readUInt16BE(0) === 0xffd8 &&
+          buf.readUInt16BE(buf.length - 2) === 0xffd9,
+        "Ảnh đại diện cần là JPG tối đa 100 KB.",
+      );
+      const value = buf.toString("base64");
+      await this.db.systemSetting.upsert({
+        where: { key },
+        create: { key, value },
+        update: { value },
+      });
+    }
+    this.updates.next("!avatars");
     return { ok: true };
   }
   @Get("group-options")
@@ -1096,6 +1164,17 @@ export class ChatController {
     } catch (e) {
       if (attachment)
         await this.files.remove(attachment.fileKey).catch(() => {});
+      if (attachment && !(e instanceof HttpException)) {
+        const trace = randomUUID().slice(0, 8);
+        console.error(
+          "CHAT_POST_SAVE",
+          trace,
+          (e as { code?: string })?.code || "unknown",
+        );
+        throw new ServiceUnavailableException(
+          "Đã tải tệp lên nhưng chưa lưu được tin nhắn. Mã " + trace,
+        );
+      }
       throw e;
     }
   }
