@@ -67,6 +67,7 @@ export class ChatController {
   ) {}
   private typing = new Subject<{ room: string; actor: string }>();
   private updates = new Subject<string>();
+  private deleted = new Subject<{ room: string; id: number }>();
   private async scope(u: any) {
     requireAccess(can(u, "menu.internal_chat"));
     const [branches, depts] = await Promise.all([
@@ -187,11 +188,11 @@ export class ChatController {
         cursor: number | null;
       }[]
     >`SELECT h.id "roomId",r.last cursor,
-    (SELECT count(*)::int FROM "InternalPost" m WHERE m."roomId"=h.id AND m.id>coalesce(r.last,0) AND m.author<>${u.id}) n,
+    (SELECT count(*)::int FROM "InternalPost" m WHERE m."roomId"=h.id AND m.body<>'' AND m.id>coalesce(r.last,0) AND m.author<>${u.id}) n,
     p.preview,p."lastAuthor",p.sender,p."at",p."lastId"
     FROM "InternalRoom" h LEFT JOIN "InternalRead" r ON r."roomId"=h.id AND r."staffId"=${u.id}
     LEFT JOIN LATERAL (SELECT author "lastAuthor",left(body,96) preview, CASE WHEN author=${u.id} THEN 'Bạn' ELSE name END sender,
-      created AS "at",id "lastId" FROM "InternalPost" WHERE "roomId"=h.id ORDER BY id DESC LIMIT 1) p ON true
+      created AS "at",id "lastId" FROM "InternalPost" WHERE "roomId"=h.id AND body<>'' ORDER BY id DESC LIMIT 1) p ON true
     WHERE h.id=ANY(${ids}::text[])`;
     return {
       me: u.id,
@@ -240,6 +241,10 @@ export class ChatController {
     await this.init(u);
     const ids = new Set((await this.visible(u)).map((r) => r.id));
     return merge(
+      this.deleted.pipe(
+        filter((e) => ids.has(e.room)),
+        map((e) => ({ data: "deleted:" + e.room + ":" + e.id })),
+      ),
       this.typing.pipe(
         filter((t) => t.actor !== u.id && ids.has(t.room)),
         map((t) => ({ data: "typing:" + t.room })),
@@ -370,9 +375,9 @@ export class ChatController {
     const where: Prisma.InternalPostWhereInput = {
       roomId: id,
       ...(q.before ? { id: { lt: postId(q.before) } } : {}),
-      ...(pick(q.q)
-        ? { body: { contains: pick(q.q).slice(0, 100), mode: "insensitive" } }
-        : {}),
+      body: pick(q.q)
+        ? { not: "", contains: pick(q.q).slice(0, 100), mode: "insensitive" }
+        : { not: "" },
       ...(q.mode === "my-shifts"
         ? {
             author: req.user.id,
@@ -403,7 +408,7 @@ export class ChatController {
     const replies = page.flatMap((p) => (p.reply ? [p.reply] : []));
     const quotes: { id: number; body: string; name: string }[] = replies.length
       ? await this.db.internalPost.findMany({
-          where: { roomId: r.id, id: { in: replies } },
+          where: { roomId: r.id, body: { not: "" }, id: { in: replies } },
           select: { id: true, body: true, name: true },
         })
       : [];
@@ -694,7 +699,11 @@ export class ChatController {
     if (!reply && !file && !shift && !assignee && !ref)
       return (await this.texts(r, u, [{ nonce, body }]))[0];
     if (reply)
-      check(await this.db.internalPost.count({ where: { roomId, id: reply } }));
+      check(
+        await this.db.internalPost.count({
+          where: { roomId, id: reply, body: { not: "" } },
+        }),
+      );
     const due = assignee ? new Date(pick(b.due)) : null;
     if (assignee) {
       requireAccess(can(u, "internal_chat.assign"));
@@ -794,6 +803,95 @@ export class ChatController {
   ) {
     const u = req.user;
     await this.room(u, roomId);
+    if (b?.action === "delete" || b?.action === "deleteMany") {
+      requireAccess(admin(u));
+      check(b.value === true, "Cần xác nhận xóa tin nhắn.");
+      const raw = b.action === "delete" ? [b.id] : b.ids;
+      check(
+        Array.isArray(raw) &&
+          raw.length > 0 &&
+          raw.length <= 100 &&
+          raw.every((i: unknown) => Number.isSafeInteger(i)),
+        "Chọn từ 1 đến 100 tin nhắn.",
+      );
+      const ids = [...new Set<number>(raw.map(postId))];
+      const removed = await this.db.$transaction(async (tx) => {
+        const room = await tx.internalRoom.update({
+          where: { id: roomId },
+          data: { revision: { increment: 1 } },
+        });
+        if (["group", "dm"].includes(room.kind))
+          requireAccess(room.members.includes(u.id));
+        const rows = await tx.internalPost.findMany({
+          where: { roomId, id: { in: ids } },
+          select: { id: true, author: true, card: true, fileKey: true },
+        });
+        check(
+          rows.length === ids.length,
+          "Có tin không thuộc cuộc trò chuyện này.",
+        );
+        const live = rows.filter((p) => {
+          const card = p.card as {
+            shiftReport?: unknown;
+            title?: string;
+            chatV2?: { deleted?: boolean };
+          } | null;
+          requireAccess(
+            !card?.shiftReport &&
+              !(room.kind === "finance" && card?.title) &&
+              p.author !== "system:chat",
+          );
+          return !card?.chatV2?.deleted;
+        });
+        // Keep nonces to prevent retries from resurrecting deleted content.
+        if (live.length)
+          await tx.internalPost.updateMany({
+            where: { roomId, id: { in: live.map((p) => p.id) } },
+            data: {
+              body: "",
+              reply: null,
+              pinned: false,
+              fileKey: null,
+              filename: null,
+              assignee: null,
+              due: null,
+              done: false,
+              card: {
+                chatV2: {
+                  removed: true,
+                  deleted: true,
+                  deletedBy: u.id,
+                  deletedAt: new Date().toISOString(),
+                },
+              },
+            },
+          });
+        return live;
+      });
+      for (const id of ids) this.deleted.next({ room: roomId, id });
+      this.updates.next(roomId);
+      const files = removed.filter((p) => p.fileKey);
+      let failed = 0;
+      for (let i = 0; i < files.length; i += 6) {
+        await Promise.all(
+          files.slice(i, i + 6).map(async (p) => {
+            try {
+              await this.files.remove(p.fileKey!);
+            } catch {
+              failed++;
+              console.warn("Chat attachment cleanup failed for post", p.id);
+            }
+          }),
+        );
+      }
+      return {
+        deleted: true,
+        ids,
+        id: ids[0],
+        count: removed.length,
+        cleanupFailed: failed > 0,
+      };
+    }
     const id = postId(b?.id);
     const result = await this.db.$transaction(async (tx) => {
       // One lock order for message writes, reactions and membership changes.
