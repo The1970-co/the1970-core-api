@@ -132,7 +132,7 @@ export class ChatPushService {
       ),
     ];
     if (!ids.length) return this.log.debug("SKIP_NO_MEMBER_DEVICE post=" + id);
-    const [staff, branches, department, reads] = await Promise.all([
+    const [staff, branches, department, reads, config] = await Promise.all([
       this.db.staffUser.findMany({
         where: { isActive: true, id: { in: ids } },
         select: {
@@ -162,11 +162,23 @@ export class ChatPushService {
         where: { roomId, last: { gte: id }, staffId: { in: ids } },
         select: { staffId: true },
       }),
+      this.db.systemSetting.findUnique({
+        where: { key: "chat.preferences.v1:" + roomId },
+        select: { value: true },
+      }),
     ]);
+    const muted = new Set(
+      (config?.value as { muted?: string[] } | null)?.muted || [],
+    );
     const active = branches.map((b) => b.id);
     const targets = devices.filter((t) => {
       const u = staff.find((s) => s.id === t.userId);
-      if (!u || u.id !== t.staffId || reads.some((r) => r.staffId === u.id))
+      if (
+        !u ||
+        muted.has(u.id) ||
+        u.id !== t.staffId ||
+        reads.some((r) => r.staffId === u.id)
+      )
         return false;
       const branch = t.deviceId!.split(":").slice(2).join(":");
       if (
@@ -210,7 +222,8 @@ export class ChatPushService {
       },
     });
     if (!message) return;
-    const alert = preview(room, message);
+    const alias = (config?.value as { alias?: string } | null)?.alias;
+    const alert = preview(alias ? { ...room, title: alias } : room, message);
     if (!alert) return;
     for (let i = 0; i < targets.length; i += 6) {
       await Promise.all(

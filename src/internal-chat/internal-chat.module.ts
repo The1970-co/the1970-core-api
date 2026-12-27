@@ -57,6 +57,17 @@ const postId = (v: any) => {
   check(Number.isSafeInteger(n) && n > 0 && n <= 2147483647);
   return n;
 };
+type Options = {
+  alias?: string;
+  theme?: string;
+  emoji?: string;
+  approval?: boolean;
+  photo?: { key: string; version: string };
+  names?: Record<string, string>;
+  pending?: Record<string, string>;
+  muted?: string[];
+};
+const configKey = (room: string) => "chat.preferences.v1:" + room;
 @Controller("internal-chat")
 @UseGuards(JwtGuard)
 export class ChatController {
@@ -176,30 +187,38 @@ export class ChatController {
       }),
     ]);
     const ids = rooms.filter((r) => !this.reportOnly(u, r)).map((r) => r.id);
-    const counts = await this.db.$queryRaw<
-      {
-        roomId: string;
-        n: number;
-        preview: string | null;
-        sender: string | null;
-        lastAuthor: string | null;
-        at: Date | null;
-        lastId: number | null;
-        cursor: number | null;
-      }[]
-    >`SELECT h.id "roomId",r.last cursor,
+    const [settings, counts] = await Promise.all([
+      this.db.systemSetting.findMany({
+        where: { key: { in: ids.map(configKey) } },
+        select: { key: true, value: true },
+      }),
+      this.db.$queryRaw<
+        {
+          roomId: string;
+          n: number;
+          preview: string | null;
+          sender: string | null;
+          lastAuthor: string | null;
+          at: Date | null;
+          lastId: number | null;
+          cursor: number | null;
+        }[]
+      >`SELECT h.id "roomId",r.last cursor,
     (SELECT count(*)::int FROM "InternalPost" m WHERE m."roomId"=h.id AND m.body<>'' AND m.id>coalesce(r.last,0) AND m.author<>${u.id}) n,
     p.preview,p."lastAuthor",p.sender,p."at",p."lastId"
     FROM "InternalRoom" h LEFT JOIN "InternalRead" r ON r."roomId"=h.id AND r."staffId"=${u.id}
     LEFT JOIN LATERAL (SELECT author "lastAuthor",left(body,96) preview, CASE WHEN author=${u.id} THEN 'Bạn' ELSE name END sender,
       created AS "at",id "lastId" FROM "InternalPost" WHERE "roomId"=h.id AND body<>'' ORDER BY id DESC LIMIT 1) p ON true
-    WHERE h.id=ANY(${ids}::text[])`;
+    WHERE h.id=ANY(${ids}::text[])`,
+    ]);
+    const config = new Map(settings.map((x) => [x.key, x.value as Options]));
     return {
       me: u.id,
       admin: admin(u),
       assign: can(u, "internal_chat.assign"),
       people,
       rooms: rooms.map((r) => {
+        const opt = config.get(configKey(r.id));
         const info = counts.find((c) => c.roomId === r.id);
         const title = r.branchId
           ? labels[r.kind] +
@@ -214,7 +233,30 @@ export class ChatController {
         return {
           id: r.id,
           kind: r.kind,
-          title,
+          title: opt?.alias || title,
+          originalTitle: opt?.alias ? title : undefined,
+          muted: opt?.muted?.includes(u.id),
+          ...(r.kind !== "dm"
+            ? {
+                theme: opt?.theme,
+                emoji: opt?.emoji,
+                photo: opt?.photo?.version,
+                approval: opt?.approval !== false,
+                names: Object.fromEntries(
+                  Object.entries(opt?.names || {}).filter(
+                    ([k]) => r.kind !== "group" || r.members.includes(k),
+                  ),
+                ),
+                pending:
+                  r.kind === "group" && admin(u)
+                    ? Object.fromEntries(
+                        Object.entries(opt?.pending || {}).filter(
+                          ([k]) => !r.members.includes(k),
+                        ),
+                      )
+                    : undefined,
+              }
+            : {}),
           reportOnly: this.reportOnly(u, r),
           revision: this.reportOnly(u, r) ? 0 : r.revision,
           branch: r.branchId
@@ -307,13 +349,275 @@ export class ChatController {
       ],
     }));
   }
+  // Compute access at read time. Never copy a system roster into InternalRoom.members.
+  private async roster(r: InternalRoom, target?: string) {
+    const [branches, staff] = await Promise.all([
+      this.db.branch.findMany({
+        where: { isActive: true, ...(r.branchId ? { id: r.branchId } : {}) },
+        select: { id: true },
+      }),
+      this.db.staffUser.findMany({
+        where: { isActive: true, ...(target ? { id: target } : {}) },
+        select: {
+          id: true,
+          role: true,
+          roles: true,
+          branchPermissions: true,
+          departments: { select: { departmentId: true } },
+        },
+      }),
+    ]);
+    return staff
+      .filter(
+        (u) =>
+          admin(u) ||
+          branches.some((b) => {
+            const grant = u.branchPermissions.find((p) => p.branchId === b.id);
+            return (
+              grant?.canView &&
+              allowed(
+                {
+                  ...u,
+                  activeBranchId: b.id,
+                  branches: [b.id],
+                  depts: u.departments.map((d) => d.departmentId),
+                },
+                r,
+              )
+            );
+          }),
+      )
+      .map((u) => u.id);
+  }
+  @Get(":id/roster")
+  async systemRoster(@Req() req: any, @Param("id") id: string) {
+    const r = await this.room(req.user, id);
+    requireAccess(!["group", "dm"].includes(r.kind));
+    return this.roster(r);
+  }
+  @Get(":id/photo")
+  async photo(@Req() req: any, @Param("id") id: string) {
+    const room = await this.room(req.user, id);
+    requireAccess(room.kind !== "dm");
+    const config = await this.db.systemSetting.findUnique({
+      where: { key: configKey(id) },
+      select: { value: true },
+    });
+    const photo = (config?.value as Options | null)?.photo;
+    check(photo, "Nhóm chưa có ảnh.");
+    return { url: await this.files.url(photo!.key, "avatar.jpg") };
+  }
+
+  @Post(":id/customize")
+  @UseInterceptors(
+    FileInterceptor("file", {
+      limits: { files: 1, fileSize: 500000, fields: 6 },
+    }),
+  )
+  async customize(
+    @Req() req: any,
+    @Param("id") id: string,
+    @Body() b: any,
+    @UploadedFile() file?: any,
+  ) {
+    const u = req.user,
+      room = await this.room(u, id),
+      action = pick(b?.action);
+    const manage = admin(u);
+    if (action !== "mute") {
+      requireAccess(
+        room.kind === "group"
+          ? manage || (action === "invite" && can(u, "internal_chat.send"))
+          : room.kind !== "dm" &&
+              manage &&
+              [
+                "alias",
+                "resetAlias",
+                "theme",
+                "emoji",
+                "photo",
+                "clearPhoto",
+                "nickname",
+              ].includes(action),
+      );
+    }
+    if (action === "nickname" && room.kind !== "group") {
+      const target = pick(b.staff);
+      check(
+        target && (await this.roster(room, target)).includes(target),
+        "Nhân viên không thuộc kênh này.",
+      );
+    }
+    let uploaded: string | undefined;
+    if (action === "photo") {
+      const bytes = file?.buffer;
+      check(
+        Buffer.isBuffer(bytes) &&
+          bytes[0] === 255 &&
+          bytes[1] === 216 &&
+          bytes[2] === 255,
+        "Chọn ảnh JPG hợp lệ.",
+      );
+      uploaded = (
+        await this.files.put({ originalname: "avatar.jpg", buffer: bytes })
+      ).fileKey;
+    }
+    const key = configKey(id);
+    let remove: string | undefined,
+      added = "",
+      queued = false;
+    try {
+      await this.db.$transaction(async (tx) => {
+        const r = await tx.internalRoom.update({
+          where: { id },
+          data: { revision: { increment: 1 } },
+        });
+        if (["dm", "group"].includes(r.kind))
+          requireAccess(r.members.includes(u.id));
+        const row = await tx.systemSetting.findUnique({
+          where: { key },
+          select: { value: true },
+        });
+        const opt: Options = { ...((row?.value as Options | null) || {}) };
+        const value = pick(b.value),
+          target = pick(b.staff);
+        switch (action) {
+          case "alias":
+            check(
+              value && value.length <= 80,
+              "Tên nhóm cần từ 1 đến 80 ký tự.",
+            );
+            opt.alias = value;
+            break;
+          case "resetAlias":
+            delete opt.alias;
+            break;
+          case "mute": {
+            check(typeof b.value === "boolean");
+            const muted = new Set(opt.muted || []);
+            if (b.value) muted.add(u.id);
+            else muted.delete(u.id);
+            opt.muted = [...muted];
+            break;
+          }
+          case "theme":
+            check(
+              /^t(0[1-9]|1[0-9]|2[0-4])$/.test(value) ||
+                ["blue", "plum", "forest", "berry", "amber", "ink"].includes(
+                  value,
+                ),
+            );
+            opt.theme = value;
+            break;
+          case "emoji":
+            check(
+              [
+                "👍",
+                "❤️",
+                "🔥",
+                "👏",
+                "✅",
+                "😂",
+                "😍",
+                "🎉",
+                "👌",
+                "💪",
+                "🙏",
+                "🚀",
+              ].includes(value),
+            );
+            opt.emoji = value;
+            break;
+          case "photo":
+          case "clearPhoto":
+            remove = opt.photo?.key;
+            if (uploaded) opt.photo = { key: uploaded, version: randomUUID() };
+            else delete opt.photo;
+            break;
+          case "nickname": {
+            check(
+              (r.kind !== "group" || r.members.includes(target)) &&
+                typeof b.value === "string" &&
+                value.length <= 32,
+            );
+            const names = { ...opt.names };
+            if (value) names[target] = value;
+            else delete names[target];
+            opt.names = names;
+            break;
+          }
+          case "approval":
+            check(typeof b.value === "boolean");
+            opt.approval = b.value;
+            break;
+          case "approve":
+          case "reject":
+          case "invite": {
+            check(target && target !== u.id);
+            const pending = { ...opt.pending };
+            if (action !== "invite")
+              check(Object.hasOwn(pending, target), "Yêu cầu đã được xử lý.");
+            if (action === "reject") {
+              delete pending[target];
+              opt.pending = pending;
+              break;
+            }
+            check(!r.members.includes(target), "Nhân viên đã có trong nhóm.");
+            check(
+              await tx.staffUser.count({
+                where: { id: target, isActive: true },
+              }),
+              "Nhân viên không còn hoạt động.",
+            );
+            if (!manage && opt.approval !== false) {
+              check(!Object.hasOwn(pending, target), "Yêu cầu đang chờ duyệt.");
+              pending[target] = u.id;
+              queued = true;
+            } else {
+              delete pending[target];
+              check(r.members.length < 5000);
+              await tx.internalRoom.update({
+                where: { id },
+                data: { members: { push: target } },
+              });
+              added = target;
+            }
+            opt.pending = pending;
+            break;
+          }
+          default:
+            throw new BadRequestException("Tùy chọn không hợp lệ.");
+        }
+        await tx.systemSetting.upsert({
+          where: { key },
+          create: { key, value: opt },
+          update: { value: opt },
+        });
+      });
+    } catch (e) {
+      if (uploaded) await this.files.remove(uploaded).catch(() => {});
+      throw e;
+    }
+    this.updates.next(id);
+    if (added) this.updates.next("@" + added);
+    if (remove)
+      await this.files
+        .remove(remove)
+        .catch(() => console.warn("Không dọn được ảnh nhóm cũ", id));
+    return { ok: true, queued };
+  }
+
   @Post(":id/rename")
   async rename(@Req() req: any, @Param("id") id: string, @Body() b: any) {
     requireAccess(admin(req.user));
     const room = await this.room(req.user, id);
-    requireAccess(room.kind === "group");
+    requireAccess(room.kind !== "dm");
     const title = pick(b?.title);
     check(title && title.length <= 80, "Tên nhóm cần từ 1 đến 80 ký tự.");
+    if (room.kind !== "group") {
+      await this.customize(req, id, { action: "alias", value: title });
+      return { id };
+    }
     const updated = await this.db.internalRoom.updateMany({
       where: { id, kind: "group", members: { has: req.user.id } },
       data: { title, revision: { increment: 1 } },
@@ -372,6 +676,19 @@ export class ChatController {
     @Query() q: any,
   ) {
     const r = await this.room(req.user, id, q.mode === "my-shifts");
+    const media = [
+      ".jpg",
+      ".jpeg",
+      ".png",
+      ".webp",
+      ".mov",
+      ".mp4",
+      ".m4a",
+      ".mp3",
+      ".webm",
+    ].map((ext) => ({
+      filename: { endsWith: ext, mode: "insensitive" as const },
+    }));
     const where: Prisma.InternalPostWhereInput = {
       roomId: id,
       ...(q.before ? { id: { lt: postId(q.before) } } : {}),
@@ -382,6 +699,17 @@ export class ChatController {
         ? {
             author: req.user.id,
             card: { path: ["shiftReport", "confirmed"], equals: true },
+          }
+        : {}),
+      ...(q.mode === "media" ? { fileKey: { not: null }, OR: media } : {}),
+      ...(q.mode === "documents"
+        ? { fileKey: { not: null }, NOT: { OR: media } }
+        : {}),
+      ...(q.mode === "links"
+        ? {
+            OR: ["https://", "http://"].map((v) => ({
+              body: { contains: v, mode: "insensitive" as const },
+            })),
           }
         : {}),
       ...(q.mode === "files" ? { fileKey: { not: null } } : {}),
