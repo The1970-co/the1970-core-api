@@ -22,6 +22,73 @@ function period(d: any) {
   const at = (t: string) => new Date(d.date + "T" + t + ":00+07:00");
   return { gte: at(d.start), lt: at(d.end) };
 }
+type Slot = { shift: string; start: string; end: string };
+const suggested: Slot[] = [
+  { shift: "Sáng", start: "08:00", end: "12:00" },
+  { shift: "Chiều", start: "12:00", end: "18:00" },
+  { shift: "Tối", start: "18:00", end: "22:00" },
+];
+function slotKey(branchId: string) {
+  return "internal-chat.shift-hours.v1." + branchId;
+}
+function slots(raw: unknown): Slot[] {
+  valid(
+    Array.isArray(raw) && raw.length >= 1 && raw.length <= 10,
+    "Cần từ 1 đến 10 ca.",
+  );
+  const names = new Set<string>();
+  const result = raw
+    .map((s) => {
+      valid(
+        typeof s?.shift === "string" &&
+          s.shift.trim().length > 0 &&
+          s.shift.length <= 40,
+        "Nhập tên ca từ 1 đến 40 ký tự.",
+      );
+      const shift = s.shift.trim(),
+        name = shift.toLocaleLowerCase("vi");
+      valid(!names.has(name), "Tên ca không được trùng.");
+      names.add(name);
+      const { start, end } = s;
+      period({ date: "2026-01-01", start, end });
+      return { shift, start, end };
+    })
+    .sort((a, b) => a.start.localeCompare(b.start));
+  for (let i = 1; i < result.length; i++)
+    valid(result[i - 1].end <= result[i].start, "Các ca không được trùng giờ.");
+  return result;
+}
+export async function readHours(db: PrismaService, branchId: string) {
+  const row = await db.systemSetting.findUnique({
+    where: { key: slotKey(branchId) },
+    select: { value: true },
+  });
+  return { slots: row ? slots(row.value) : suggested, configured: !!row };
+}
+export async function writeHours(
+  db: PrismaService,
+  branchId: string,
+  raw: unknown,
+) {
+  const key = slotKey(branchId),
+    value = slots(raw);
+  await db.systemSetting.upsert({
+    where: { key },
+    create: { key, value },
+    update: { value },
+  });
+  return { slots: value, configured: true };
+}
+async function checkedPeriod(db: PrismaService, branchId: string, input: any) {
+  const { slots } = await readHours(db, branchId);
+  const slot = slots.find((s) => s.shift === input?.shift);
+  valid(
+    slot && slot.start === input.start && slot.end === input.end,
+    "Cài đặt ca đã thay đổi. Mở lại báo cáo để lấy giờ mới.",
+  );
+  return period({ date: input.date, ...slot });
+}
+
 async function posCash(
   db: PrismaService,
   branchId: string,
@@ -43,7 +110,7 @@ export async function shiftTotals(
   branchId: string,
   input: unknown,
 ) {
-  const between = period(input);
+  const between = await checkedPeriod(db, branchId, input);
   const [payments, vouchers] = await Promise.all([
     posCash(db, branchId, between),
     db.cashVoucher.findMany({
@@ -97,12 +164,8 @@ export async function shiftCard(
   } catch {
     throw new BadRequestException("Mẫu không hợp lệ.");
   }
-  const between = period(d);
-  valid(
-    ["Sáng", "Chiều", "Tối", "Cả ngày", "Khác"].includes(d.shift) &&
-      d.confirmed === true,
-    "Cần xác nhận báo cáo trước khi gửi.",
-  );
+  const between = await checkedPeriod(db, branchId, d);
+  valid(d.confirmed === true, "Cần xác nhận báo cáo trước khi gửi.");
   function field(key: string, max: number, required = true) {
     const t = d[key];
     valid(

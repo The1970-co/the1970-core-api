@@ -1,4 +1,10 @@
-import { shiftCard, shiftTotals, validatePhoto } from "./shift-report";
+import {
+  readHours,
+  writeHours,
+  shiftCard,
+  shiftTotals,
+  validatePhoto,
+} from "./shift-report";
 import {
   Module,
   Controller,
@@ -297,6 +303,12 @@ export class ChatController {
       ...(pick(q.q)
         ? { body: { contains: pick(q.q).slice(0, 100), mode: "insensitive" } }
         : {}),
+      ...(q.mode === "my-shifts"
+        ? {
+            author: req.user.id,
+            card: { path: ["shiftReport", "confirmed"], equals: true },
+          }
+        : {}),
       ...(q.mode === "files" ? { fileKey: { not: null } } : {}),
       ...(q.mode === "pin"
         ? { pinned: true }
@@ -442,6 +454,23 @@ export class ChatController {
     if (created) this.push.dispatch(p);
     this.updates.next(roomId);
     return p;
+  }
+  @Get(":id/shift-hours")
+  async hours(@Req() req: any, @Param("id") id: string) {
+    const room = await this.room(req.user, id);
+    requireAccess(
+      room.kind === "finance" &&
+        room.branchId &&
+        can(req.user, "internal_chat.send"),
+    );
+    return readHours(this.db, room.branchId!);
+  }
+  @Post(":id/shift-hours")
+  async setHours(@Req() req: any, @Param("id") id: string, @Body() b: any) {
+    requireAccess(admin(req.user));
+    const room = await this.room(req.user, id);
+    requireAccess(room.kind === "finance" && room.branchId);
+    return writeHours(this.db, room.branchId!, b?.slots);
   }
   @Get(":id/shift-totals")
   async totals(@Req() req: any, @Param("id") id: string, @Query() q: any) {
