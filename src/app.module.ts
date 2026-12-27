@@ -1,4 +1,5 @@
 import { Module } from "@nestjs/common";
+import { WorkScheduleModule } from "./work-schedule/work-schedule.module";
 import { PrismaModule } from "./prisma/prisma.module";
 import { AuthModule } from "./auth/auth.module";
 import { ProductModule } from "./product/product.module";
@@ -52,6 +53,7 @@ import { InternalChatModule } from "./internal-chat/internal-chat.module";
 @Module({
   imports: [
     PrismaModule,
+    WorkScheduleModule,
     InternalChatModule,
     MusicModule,
     AuthModule,

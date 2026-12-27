@@ -4494,3 +4494,53 @@ model InternalRead {
   last Int
   @@id([roomId,staffId])
 }
+
+model WorkScheduleWeek {
+  weekStart  String   @id
+  revision   Int      @default(1)
+  draft      Json
+  published  Json?
+  updatedBy  String
+  updatedAt  DateTime @updatedAt
+  publishedAt DateTime?
+}
+
+model WorkSchedulePerson {
+  id             String   @id @default(cuid())
+  name           String
+  code           String   @unique
+  mainBranchId   String?
+  accountId      String?  @unique
+  fingerprintCode String? @unique
+  isActive       Boolean  @default(true)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+  @@index([mainBranchId, isActive])
+}
+
+model WorkScheduleRequest {
+  id           String   @id @default(cuid())
+  weekStart    String
+  personId     String
+  requesterId  String
+  baseRevision Int
+  proposal     Json
+  branchIds    String[]
+  reason       String
+  status       String   @default("PENDING")
+  decisionBy   String?
+  decisionAt   DateTime?
+  createdAt    DateTime @default(now())
+  @@index([status, weekStart])
+  @@index([requesterId, createdAt])
+}
+
+model WorkScheduleAttendance {
+  id          String   @id @default(cuid())
+  weekStart   String
+  personId    String
+  minutes     Int
+  updatedBy   String
+  updatedAt   DateTime @updatedAt
+  @@unique([weekStart, personId])
+}
