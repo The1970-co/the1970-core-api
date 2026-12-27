@@ -1,4 +1,5 @@
 import {
+  ledger,
   readHours,
   writeHours,
   shiftCard,
@@ -431,7 +432,10 @@ export class ChatController {
       transfer: t.id,
     };
   }
-  private async save(data: Prisma.InternalPostUncheckedCreateInput) {
+  private async save(
+    data: Prisma.InternalPostUncheckedCreateInput,
+    report?: string,
+  ) {
     const { roomId, author, nonce } = data;
     const { p, created } = await this.db.$transaction(async (tx) => {
       // Serialize writes before allocating the receipt cursor.
@@ -441,6 +445,19 @@ export class ChatController {
       });
       if (["group", "dm"].includes(room.kind))
         requireAccess(room.members.includes(author));
+      if (report !== undefined) {
+        const old = await tx.internalPost.findUnique({
+          where: { roomId_author_nonce: { roomId, author, nonce } },
+        });
+        if (old) return { p: old, created: false };
+        requireAccess(room.kind === "finance" && room.branchId);
+        const card = await shiftCard(tx, room.branchId!, report, roomId);
+        data = {
+          ...data,
+          body: card.title,
+          card: JSON.parse(JSON.stringify(card)),
+        };
+      }
       const [inserted] = await tx.internalPost.createManyAndReturn({
         data: [data],
         skipDuplicates: true,
@@ -454,6 +471,26 @@ export class ChatController {
     if (created) this.push.dispatch(p);
     this.updates.next(roomId);
     return p;
+  }
+  @Get("shift-ledger")
+  async dailyLedger(@Req() req: any, @Query("date") date: string) {
+    requireAccess(admin(req.user));
+    const u = await this.scope(req.user);
+    const rooms = await this.db.internalRoom.findMany({
+      where: { kind: "finance", branchId: { in: u.branches } },
+      select: { id: true, branchId: true, title: true },
+    });
+    return ledger(
+      this.db,
+      date,
+      rooms.map((r) => ({
+        id: r.id,
+        branchId: r.branchId!,
+        name:
+          u.branchRows.find((b: { id: string }) => b.id === r.branchId)?.name ||
+          r.title,
+      })),
+    );
   }
   @Get(":id/shift-hours")
   async hours(@Req() req: any, @Param("id") id: string) {
@@ -480,7 +517,7 @@ export class ChatController {
         room.branchId &&
         can(req.user, "internal_chat.send"),
     );
-    return shiftTotals(this.db, room.branchId!, q);
+    return shiftTotals(this.db, room.branchId!, q, id);
   }
   @Post(":id/posts")
   @UseInterceptors(
@@ -564,25 +601,24 @@ export class ChatController {
       });
       if (saved) return clean(saved);
     }
-    const card = shift
-      ? await shiftCard(this.db, r.branchId!, b.shiftReport)
-      : ref
-        ? await this.snapshot(r, ref)
-        : undefined;
+    const card = ref ? await this.snapshot(r, ref) : undefined;
     const attachment = file ? await this.files.put(file) : null;
     try {
-      const p = await this.save({
-        roomId,
-        author: u.id,
-        name: u.name,
-        nonce,
-        body: body || card?.title || attachment?.filename || "",
-        reply,
-        assignee,
-        due,
-        ...attachment,
-        ...(card ? { card: JSON.parse(JSON.stringify(card)) } : {}),
-      });
+      const p = await this.save(
+        {
+          roomId,
+          author: u.id,
+          name: u.name,
+          nonce,
+          body: body || card?.title || attachment?.filename || "",
+          reply,
+          assignee,
+          due,
+          ...attachment,
+          ...(card ? { card: JSON.parse(JSON.stringify(card)) } : {}),
+        },
+        shift ? b.shiftReport : undefined,
+      );
       if (attachment && p.fileKey !== attachment.fileKey)
         await this.files.remove(attachment.fileKey).catch(() => {});
       return clean(p);

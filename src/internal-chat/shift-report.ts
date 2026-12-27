@@ -1,5 +1,5 @@
 import { BadRequestException } from "@nestjs/common";
-import { PrismaService } from "../prisma/prisma.service";
+import type { Prisma } from "@prisma/client";
 function valid(
   ok: unknown,
   reason = "Kiểm tra lại thông tin báo cáo ca.",
@@ -58,18 +58,14 @@ function slots(raw: unknown): Slot[] {
     valid(result[i - 1].end <= result[i].start, "Các ca không được trùng giờ.");
   return result;
 }
-export async function readHours(db: PrismaService, branchId: string) {
+export async function readHours(db: DB, branchId: string) {
   const row = await db.systemSetting.findUnique({
     where: { key: slotKey(branchId) },
     select: { value: true },
   });
   return { slots: row ? slots(row.value) : suggested, configured: !!row };
 }
-export async function writeHours(
-  db: PrismaService,
-  branchId: string,
-  raw: unknown,
-) {
+export async function writeHours(db: DB, branchId: string, raw: unknown) {
   const key = slotKey(branchId),
     value = slots(raw);
   await db.systemSetting.upsert({
@@ -79,18 +75,132 @@ export async function writeHours(
   });
   return { slots: value, configured: true };
 }
-async function checkedPeriod(db: PrismaService, branchId: string, input: any) {
+type DB = Prisma.TransactionClient;
+async function reports(db: DB, rooms: string[], date: string) {
+  const rows = await db.internalPost.findMany({
+    where: {
+      roomId: { in: rooms },
+      card: { path: ["shiftReport", "date"], equals: date },
+    },
+    orderBy: { id: "desc" },
+    select: {
+      id: true,
+      roomId: true,
+      author: true,
+      name: true,
+      created: true,
+      card: true,
+      filename: true,
+    },
+  });
+  return rows.flatMap(({ card, ...post }) => {
+    const c = card as {
+      shiftReport?: {
+        confirmed: boolean;
+        date: string;
+        start: string;
+        end: string;
+        shift: string;
+        remaining: number;
+        schedule?: Slot[];
+      };
+      chatV2?: { removed?: boolean };
+    } | null;
+    const d = c?.shiftReport;
+    return d?.confirmed &&
+      !c?.chatV2?.removed &&
+      Number.isSafeInteger(d.remaining)
+      ? [{ ...post, report: d }]
+      : [];
+  });
+}
+function matches(s: Slot, r: Slot) {
+  return s.start === r.start && s.end === r.end;
+}
+async function handover(
+  db: DB,
+  roomId: string,
+  date: string,
+  shift: string,
+  plan: Slot[],
+) {
+  const index = plan.findIndex((s) => s.shift === shift);
+  valid(index >= 0);
+  const day = index
+    ? date
+    : new Date(Date.parse(date + "T00:00:00Z") - 86400000)
+        .toISOString()
+        .slice(0, 10);
+  const rows = await reports(db, [roomId], day);
+  const prior = index
+    ? plan[index - 1]
+    : (rows[0]?.report.schedule || plan).at(-1)!;
+  const found = rows.find((x) => matches(prior, x.report));
+  return {
+    date: day,
+    shift: found?.report.shift || prior.shift,
+    opening: found?.report.remaining ?? null,
+    previousId: found?.id ?? null,
+    author: found?.name ?? null,
+  };
+}
+export async function ledger(
+  db: DB,
+  date: string,
+  rooms: { id: string; branchId: string; name: string }[],
+) {
+  period({ date, start: "00:00", end: "01:00" });
+  const [rows, settings] = await Promise.all([
+    reports(
+      db,
+      rooms.map((r) => r.id),
+      date,
+    ),
+    db.systemSetting.findMany({
+      where: { key: { in: rooms.map((r) => slotKey(r.branchId)) } },
+      select: { key: true, value: true },
+    }),
+  ]);
+  const past =
+    date < new Date(Date.now() + 25200000).toISOString().slice(0, 10);
+  return rooms
+    .map((room) => {
+      const records = rows.filter((x) => x.roomId === room.id);
+      const configured = settings.find((s) => s.key === slotKey(room.branchId));
+      const plan =
+        (past && records[0]?.report.schedule) ||
+        (configured ? slots(configured.value) : suggested);
+      const schedule = plan.map((slot) => ({
+        ...slot,
+        posts: records.filter((x) => matches(slot, x.report)),
+      }));
+      return {
+        room: room.id,
+        name: room.name,
+        schedule,
+        other: records.filter((x) => !plan.some((s) => matches(s, x.report))),
+      };
+    })
+    .sort((a, b) => a.name.localeCompare(b.name, "vi"));
+}
+
+async function checkedPeriod(db: DB, branchId: string, input: any) {
   const { slots } = await readHours(db, branchId);
   const slot = slots.find((s) => s.shift === input?.shift);
   valid(
     slot && slot.start === input.start && slot.end === input.end,
     "Cài đặt ca đã thay đổi. Mở lại báo cáo để lấy giờ mới.",
   );
-  return period({ date: input.date, ...slot });
+  return {
+    between: period({ date: input.date, ...slot }),
+    plan: slots,
+    date: input.date as string,
+    shift: slot.shift,
+  };
 }
 
 async function posCash(
-  db: PrismaService,
+  db: DB,
   branchId: string,
   between: ReturnType<typeof period>,
 ) {
@@ -106,12 +216,18 @@ async function posCash(
   return Math.round(Number(payments._sum.amount || 0));
 }
 export async function shiftTotals(
-  db: PrismaService,
+  db: DB,
   branchId: string,
   input: unknown,
+  roomId: string,
 ) {
-  const between = await checkedPeriod(db, branchId, input);
-  const [payments, vouchers] = await Promise.all([
+  const { between, plan, date, shift } = await checkedPeriod(
+    db,
+    branchId,
+    input,
+  );
+  const [carry, payments, vouchers] = await Promise.all([
+    handover(db, roomId, date, shift, plan),
     posCash(db, branchId, between),
     db.cashVoucher.findMany({
       where: {
@@ -138,6 +254,7 @@ export async function shiftTotals(
     }),
   ]);
   return {
+    carry,
     pos: payments,
     expenses: Math.round(vouchers.reduce((s, x) => s + Number(x.amount), 0)),
     details: vouchers
@@ -153,9 +270,10 @@ export async function shiftTotals(
   };
 }
 export async function shiftCard(
-  db: PrismaService,
+  db: DB,
   branchId: string,
   raw: unknown,
+  roomId: string,
 ) {
   valid(typeof raw === "string" && raw.length < 10000);
   let d: any;
@@ -164,7 +282,7 @@ export async function shiftCard(
   } catch {
     throw new BadRequestException("Mẫu không hợp lệ.");
   }
-  const between = await checkedPeriod(db, branchId, d);
+  const { between, plan, date, shift } = await checkedPeriod(db, branchId, d);
   valid(d.confirmed === true, "Cần xác nhận báo cáo trước khi gửi.");
   function field(key: string, max: number, required = true) {
     const t = d[key];
@@ -182,10 +300,17 @@ export async function shiftCard(
   }
   const expenses = number("expenses");
   const remaining = number("remaining");
+  const carry = await handover(db, roomId, date, shift, plan);
+  const opening = number("opening");
+  valid(
+    d.previousId === carry.previousId &&
+      (carry.opening === null || opening === carry.opening),
+    "Tiền bàn giao đã thay đổi. Chọn Sửa lại để kiểm tra số mới.",
+  );
   const pos = await posCash(db, branchId, between);
   valid(
     number("pos") === pos,
-    "Số tiền mặt POS đã thay đổi. Chọn Sửa lại, cập nhật POS và xác nhận lại.",
+    "Số tiền mặt POS đã thay đổi. Chọn Sửa lại để nhận số mới và xác nhận lại.",
   );
 
   return {
@@ -200,7 +325,13 @@ export async function shiftCard(
       start: d.start,
       end: d.end,
       pos,
-      difference: remaining - pos,
+      opening,
+      previousId: carry.previousId,
+      previousShift: carry.shift,
+      previousDate: carry.date,
+      expected: opening + pos,
+      schedule: plan,
+      difference: remaining - (opening + pos),
       nt: number("nt"),
       expenses,
       details: field("details", 1200, expenses > 0),
