@@ -2,6 +2,7 @@ import {
   BadRequestException,
   ServiceUnavailableException,
   Injectable,
+  StreamableFile,
 } from "@nestjs/common";
 import {
   S3Client,
@@ -143,6 +144,22 @@ export class ChatStorage {
       this.failure(e, "ghi");
     }
     return { fileKey, filename };
+  }
+  async streamPhoto(Key: string) {
+    const { s, Bucket } = this.config();
+    try {
+      const { Body, ContentLength } = await s.send(
+        new GetObjectCommand({ Bucket, Key }),
+      );
+      if (!Body || !("pipe" in Body)) throw new Error("Empty response");
+      return new StreamableFile(Body, {
+        type: "application/octet-stream",
+        disposition: 'attachment; filename="photo"',
+        length: ContentLength,
+      });
+    } catch (e) {
+      this.failure(e, "đọc");
+    }
   }
   async remove(Key: string) {
     const { s, Bucket } = this.config();

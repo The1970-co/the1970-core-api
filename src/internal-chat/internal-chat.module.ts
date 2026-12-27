@@ -19,6 +19,7 @@ import {
   ForbiddenException,
   BadRequestException,
   HttpException,
+  Header,
   ServiceUnavailableException,
   UseInterceptors,
   UploadedFile,
@@ -214,7 +215,7 @@ export class ChatController {
     (SELECT count(*)::int FROM "InternalPost" m WHERE m."roomId"=h.id AND m.body<>'' AND m.id>coalesce(r.last,0) AND m.author<>${u.id}) n,
     p.preview,p."lastAuthor",p.sender,p."at",p."lastId"
     FROM "InternalRoom" h LEFT JOIN "InternalRead" r ON r."roomId"=h.id AND r."staffId"=${u.id}
-    LEFT JOIN LATERAL (SELECT author "lastAuthor",left(body,96) preview, CASE WHEN author=${u.id} THEN 'Bạn' ELSE name END sender,
+    LEFT JOIN LATERAL (SELECT author "lastAuthor",CASE WHEN body=filename AND lower(filename) ~ '[.](jpg|jpeg|png|webp)$' THEN 'Ảnh' ELSE left(body,96) END preview, CASE WHEN author=${u.id} THEN 'Bạn' ELSE name END sender,
       created AS "at",id "lastId" FROM "InternalPost" WHERE "roomId"=h.id AND body<>'' ORDER BY id DESC LIMIT 1) p ON true
     WHERE h.id=ANY(${ids}::text[])`,
     ]);
@@ -738,11 +739,9 @@ export class ChatController {
     members.forEach((id) => this.updates.next("@" + id));
     return { id: room.id };
   }
-  @Get(":id/posts") async posts(
-    @Req() req: any,
-    @Param("id") id: string,
-    @Query() q: any,
-  ) {
+  @Header("Cache-Control", "private, no-store")
+  @Get(":id/posts")
+  async posts(@Req() req: any, @Param("id") id: string, @Query() q: any) {
     const r = await this.room(req.user, id, q.mode === "my-shifts");
     const media = [
       ".jpg",
@@ -803,20 +802,43 @@ export class ChatController {
     const page = items.slice(0, 40).reverse();
     const replies = page.flatMap((p) => (p.reply ? [p.reply] : []));
     const quotes: { id: number; body: string; name: string }[] = replies.length
-      ? await this.db.internalPost.findMany({
-          where: { roomId: r.id, body: { not: "" }, id: { in: replies } },
-          select: { id: true, body: true, name: true },
-        })
+      ? await this.db.internalPost
+          .findMany({
+            where: { roomId: r.id, body: { not: "" }, id: { in: replies } },
+            select: { id: true, body: true, name: true, filename: true },
+          })
+          .then((rows) =>
+            rows.map(({ id, body, name, filename }) => ({
+              id,
+              name,
+              body:
+                filename === body && /[.](png|jpe?g|webp)$/i.test(body)
+                  ? "Ảnh"
+                  : body,
+            })),
+          )
       : [];
     return {
       more: items.length > 40,
       receipts: reads,
-      items: page.map((p) => ({
-        ...clean(p),
-        ...(p.author === req.user.id ? { clientNonce: p.nonce } : {}),
-        quote: quotes.find((x) => x.id === p.reply),
-        seen: reads.filter((x) => x.last >= p.id).length,
-      })),
+      items: await Promise.all(
+        page.map(async (p) => ({
+          ...(q.photos === "1" &&
+          p.fileKey &&
+          p.filename &&
+          /[.](png|jpe?g|webp)$/i.test(p.filename)
+            ? {
+                photoUrl: await Promise.resolve()
+                  .then(() => this.files.url(p.fileKey!, p.filename))
+                  .catch(() => undefined),
+              }
+            : {}),
+          ...clean(p),
+          ...(p.author === req.user.id ? { clientNonce: p.nonce } : {}),
+          quote: quotes.find((x) => x.id === p.reply),
+          seen: reads.filter((x) => x.last >= p.id).length,
+        })),
+      ),
     };
   }
   @Post(":id/read") async read(
@@ -1178,7 +1200,10 @@ export class ChatController {
       throw e;
     }
   }
-  @Get(":id/file/:pid") async download(
+  @Header("Cache-Control", "private, no-store")
+  @Header("X-Content-Type-Options", "nosniff")
+  @Get(":id/file/:pid")
+  async download(
     @Req() req: any,
     @Param("id") roomId: string,
     @Param("pid") pid: string,
@@ -1199,6 +1224,10 @@ export class ChatController {
       },
     });
     check(p?.fileKey);
+    if (view === "save") {
+      check(p.filename && /[.](png|jpe?g|webp)$/i.test(p.filename));
+      return this.files.streamPhoto(p.fileKey);
+    }
     return {
       url: await this.files.url(p.fileKey, view === "1" ? p.filename : null),
     };
