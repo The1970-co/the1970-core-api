@@ -94,15 +94,31 @@ export class ChatController {
       deptRows: depts,
     };
   }
-  private async room(u: any, id: string) {
+  // Limited reporting is not finance chat membership.
+  private reportOnly(s: any, r: InternalRoom) {
+    return (
+      r.kind === "finance" &&
+      !!r.branchId &&
+      r.branchId === s.activeBranchId &&
+      s.branches.includes(r.branchId) &&
+      !can(s, "finance.view") &&
+      [
+        "menu.internal_chat",
+        "internal_chat.send",
+        "internal_chat.assign",
+      ].every((k) => can(s, k))
+    );
+  }
+  private async room(u: any, id: string, report = false) {
     const [r, s] = await Promise.all([
       this.db.internalRoom.findUnique({ where: { id } }),
       this.scope(u),
     ]);
-    if (!r || !allowed(s, r)) throw new ForbiddenException();
+    if (!r || !(allowed(s, r) || (report && this.reportOnly(s, r))))
+      throw new ForbiddenException();
     return r;
   }
-  private async visible(u: any) {
+  private async visible(u: any, reports = false) {
     const rooms = await this.db.internalRoom.findMany({
       where: {
         OR: [
@@ -113,7 +129,9 @@ export class ChatController {
         ],
       },
     });
-    return rooms.filter((r) => allowed(u, r));
+    return rooms.filter(
+      (r) => allowed(u, r) || (reports && this.reportOnly(u, r)),
+    );
   }
   private async init(u: any) {
     const rows: Prisma.InternalRoomCreateManyInput[] = [
@@ -149,14 +167,14 @@ export class ChatController {
     const u = await this.scope(req.user);
     await this.init(u);
     const [rooms, people] = await Promise.all([
-      this.visible(u),
+      this.visible(u, true),
       this.db.staffUser.findMany({
         where: { isActive: true },
         select: { id: true, name: true },
         orderBy: { name: "asc" },
       }),
     ]);
-    const ids = rooms.map((r) => r.id);
+    const ids = rooms.filter((r) => !this.reportOnly(u, r)).map((r) => r.id);
     const counts = await this.db.$queryRaw<
       {
         roomId: string;
@@ -196,7 +214,8 @@ export class ChatController {
           id: r.id,
           kind: r.kind,
           title,
-          revision: r.revision,
+          reportOnly: this.reportOnly(u, r),
+          revision: this.reportOnly(u, r) ? 0 : r.revision,
           branch: r.branchId
             ? u.branchRows.find((b: any) => b.id === r.branchId)?.name
             : null,
@@ -209,7 +228,9 @@ export class ChatController {
           members: r.members,
           unread: info?.n || 0,
           send:
-            can(u, "internal_chat.send") && (r.kind !== "notice" || admin(u)),
+            !this.reportOnly(u, r) &&
+            can(u, "internal_chat.send") &&
+            (r.kind !== "notice" || admin(u)),
         };
       }),
     };
@@ -255,12 +276,53 @@ export class ChatController {
     this.typing.next({ room: id, actor: req.user.id });
     return { ok: true };
   }
+  @Get("group-options")
+  async groupOptions(@Req() req: any) {
+    requireAccess(admin(req.user));
+    const branches = await this.db.branch.findMany({
+      where: { isActive: true },
+      select: { id: true, name: true },
+      orderBy: { name: "asc" },
+    });
+    const main = await this.db.staffUser.findMany({
+      where: { isActive: true },
+      select: { id: true, branchId: true },
+    });
+    const links = await this.db.staffBranchPermission.findMany({
+      where: { branchId: { in: branches.map((x) => x.id) }, canView: true },
+      select: { branchId: true, staffId: true },
+    });
+    return branches.map((b) => ({
+      ...b,
+      members: [
+        ...new Set([
+          ...main.filter((x) => x.branchId === b.id).map((x) => x.id),
+          ...links.filter((l) => l.branchId === b.id).map((l) => l.staffId),
+        ]),
+      ],
+    }));
+  }
+  @Post(":id/rename")
+  async rename(@Req() req: any, @Param("id") id: string, @Body() b: any) {
+    requireAccess(admin(req.user));
+    const room = await this.room(req.user, id);
+    requireAccess(room.kind === "group");
+    const title = pick(b?.title);
+    check(title && title.length <= 80, "Tên nhóm cần từ 1 đến 80 ký tự.");
+    const updated = await this.db.internalRoom.updateMany({
+      where: { id, kind: "group", members: { has: req.user.id } },
+      data: { title, revision: { increment: 1 } },
+    });
+    requireAccess(updated.count === 1);
+    this.updates.next(id);
+    return { id };
+  }
   @Post("rooms") async create(@Req() req: any, @Body() b: any) {
     const u = await this.scope(req.user);
     requireAccess(can(u, "internal_chat.send"));
     check(
       Array.isArray(b?.members) &&
-        b.members.length <= 200 &&
+        b.members.length <= 5000 &&
         b.members.every((x: any) => typeof x === "string"),
     );
     const members = Array.from(new Set<string>([u.id, ...b.members])).sort();
@@ -304,7 +366,7 @@ export class ChatController {
     @Param("id") id: string,
     @Query() q: any,
   ) {
-    const r = await this.room(req.user, id);
+    const r = await this.room(req.user, id, q.mode === "my-shifts");
     const where: Prisma.InternalPostWhereInput = {
       roomId: id,
       ...(q.before ? { id: { lt: postId(q.before) } } : {}),
@@ -330,10 +392,12 @@ export class ChatController {
         take: 41,
         orderBy: { id: "desc" },
       }),
-      this.db.internalRead.findMany({
-        where: { roomId: id, staffId: { not: req.user.id } },
-        select: { last: true, staffId: true },
-      }),
+      q.mode === "my-shifts"
+        ? Promise.resolve<Array<{ last: number; staffId: string }>>([])
+        : this.db.internalRead.findMany({
+            where: { roomId: id, staffId: { not: req.user.id } },
+            select: { last: true, staffId: true },
+          }),
     ]);
     const page = items.slice(0, 40).reverse();
     const replies = page.flatMap((p) => (p.reply ? [p.reply] : []));
@@ -561,7 +625,7 @@ export class ChatController {
   }
   @Get(":id/shift-hours")
   async hours(@Req() req: any, @Param("id") id: string) {
-    const room = await this.room(req.user, id);
+    const room = await this.room(req.user, id, true);
     requireAccess(
       room.kind === "finance" &&
         room.branchId &&
@@ -578,13 +642,14 @@ export class ChatController {
   }
   @Get(":id/shift-totals")
   async totals(@Req() req: any, @Param("id") id: string, @Query() q: any) {
-    const room = await this.room(req.user, id);
+    const room = await this.room(req.user, id, true);
     requireAccess(
       room.kind === "finance" &&
         room.branchId &&
         can(req.user, "internal_chat.send"),
     );
-    return shiftTotals(this.db, room.branchId!, q, id);
+    const totals = await shiftTotals(this.db, room.branchId!, q, id);
+    return can(req.user, "finance.view") ? totals : { ...totals, details: "" };
   }
   @Post(":id/posts")
   @UseInterceptors(
@@ -604,7 +669,7 @@ export class ChatController {
     @UploadedFile() file?: any,
   ) {
     const u = req.user,
-      r = await this.room(u, roomId);
+      r = await this.room(u, roomId, b?.shiftReport !== undefined);
     requireAccess(
       can(u, "internal_chat.send") && (r.kind !== "notice" || admin(u)),
     );
@@ -703,9 +768,19 @@ export class ChatController {
     @Param("pid") pid: string,
     @Query("view") view?: string,
   ) {
-    await this.room(req.user, roomId);
+    const r = await this.room(req.user, roomId, true);
+    const restricted = r.kind === "finance" && !can(req.user, "finance.view");
     const p = await this.db.internalPost.findFirst({
-      where: { roomId, id: postId(pid) },
+      where: {
+        roomId,
+        id: postId(pid),
+        ...(restricted
+          ? {
+              author: req.user.id,
+              card: { path: ["shiftReport", "confirmed"], equals: true },
+            }
+          : {}),
+      },
     });
     check(p?.fileKey);
     return {

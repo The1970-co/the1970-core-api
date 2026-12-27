@@ -7,17 +7,39 @@ const isManager=(r:string)=>['branch-manager','manager'].includes(r.toLowerCase(
 const json=(x:unknown)=>JSON.parse(JSON.stringify(x));
 const str=(s:unknown,max=200)=>typeof s==='string'?s.trim().slice(0,max):'';
 type Person={id:string;name:string;code:string;mainBranchId:string|null;accountId:string|null;fingerprintCode:string|null;isActive:boolean};
-type Context={active:string;allow:(action:string)=>boolean;id:string;admin:boolean;managed:string[];personId:string|null};
+type Context={globalSelf:boolean;active:string;allow:(action:string)=>boolean;id:string;admin:boolean;managed:string[];personId:string|null};
 @Injectable()
 export class WorkScheduleService {
  constructor(private db:PrismaService){}
  private week(raw:unknown){if(!isMonday(raw))throw new BadRequestException('Chọn thứ Hai của tuần.');return raw;}
+ private settingKey='work_schedule.global_self.v1';
+ async toggle(u:any,enabled:unknown){
+  const c=await this.context(u);
+  if(!c.admin)throw new ForbiddenException();
+  if(typeof enabled!=='boolean')throw new BadRequestException();
+  return this.db.$transaction(async tx=>{
+   const key=this.settingKey;
+   await tx.systemSetting.upsert({where:{key},create:{key,value:enabled},update:{value:enabled}});
+   if(!enabled)return {created:0};
+   const accounts=await tx.staffUser.findMany({where:{isActive:true},select:{id:true,name:true,branchId:true,code:true}});
+   const existing=await tx.workSchedulePerson.findMany({select:{accountId:true,code:true}});
+   const linked=new Set(existing.map(p=>p.accountId)),codes=new Set(existing.map(p=>p.code.toUpperCase()));
+   const data=accounts.filter(a=>!linked.has(a.id)).map(a=>({accountId:a.id,name:a.name,code:a.code.toUpperCase(),mainBranchId:a.branchId}));
+   const fresh=data.filter(p=>!codes.has(p.code)&&!!p.code);
+   const created=(await tx.workSchedulePerson.createMany({data:fresh,skipDuplicates:true})).count;
+   return {created,skipped:data.length-created};
+  });
+ }
+ async access(u:any){
+  try{const c=await this.context(u);return {allowed:c.globalSelf}}
+  catch(e){if(e instanceof ForbiddenException)return {allowed:false};throw e}
+ }
  private async context(u:any):Promise<Context>{
   const id=idOf(u);if(!id)throw new ForbiddenException();
-  const [staff,person,links]=await Promise.all([
-   this.db.staffUser.findUnique({where:{id},select:{id:true,isActive:true,branchId:true,role:true}}),
+  const [staff,person,links,setting]=await Promise.all([
+   this.db.staffUser.findUnique({where:{id},select:{id:true,isActive:true,branchId:true,role:true,name:true,code:true}}),
    this.db.workSchedulePerson.findUnique({where:{accountId:id},select:{id:true,isActive:true}}),
-   this.db.staffBranchRole.findMany({where:{staffId:id},select:{branchId:true,roleCode:true}})
+   this.db.staffBranchRole.findMany({where:{staffId:id},select:{branchId:true,roleCode:true}}),this.db.systemSetting.findUnique({where:{key:this.settingKey}})
   ]);
   if(!staff?.isActive)throw new ForbiddenException('Tài khoản không hoạt động.');
   const rs=roles(u),admin=rs.some(x=>['admin','owner'].includes(x));
@@ -29,12 +51,19 @@ export class WorkScheduleService {
    for(const k of [...(row.permissionKeys||[]),...(row.extraPermissionKeys||[])])grants.add(k);
    for(const k of row.deniedPermissionKeys||[])denials.add(k);
   }
-  const has=(k:string)=>admin||(!denials.has(k)&&(grants.has(k)||grants.has('*')));
+  const globalSelf=setting?.value===true;
+  const defaults=['menu.work_schedule','work_schedule.self','work_schedule.request'];
+  const has=(k:string)=>admin||(!denials.has(k)&&(grants.has(k)||grants.has('*')||(globalSelf&&defaults.includes(k))));
   if(!has('menu.work_schedule'))throw new ForbiddenException('Chưa được cấp quyền Lịch làm việc.');
   const allow=(action:string)=>has('work_schedule.'+action);
   const role=links.find(l=>l.branchId===active)?.roleCode??(staff.branchId===active?staff.role:null);
   const managed=active&&allow('approve')&&isManager(String(role||''))?[active]:[];
-  return {id,admin,managed,active,allow,personId:person?.isActive?person.id:null};
+  let profile=person;
+  if(!profile&&globalSelf&&allow('self')&&staff.code){
+   await this.db.workSchedulePerson.createMany({data:[{name:staff.name,code:staff.code.toUpperCase(),mainBranchId:staff.branchId,accountId:id}],skipDuplicates:true});
+   profile=await this.db.workSchedulePerson.findUnique({where:{accountId:id},select:{id:true,isActive:true}});
+  }
+  return {globalSelf,id,admin,managed,active,allow,personId:profile?.isActive?profile.id:null};
  }
  private canManage(c:Context,ids:string[]){return c.admin||(ids.length>0&&ids.every(id=>c.managed.includes(id)));}
  private async branches(db:any):Promise<Branch[]>{return db.branch.findMany({select:{id:true,name:true,isActive:true},orderBy:{name:'asc'}});}
@@ -63,7 +92,7 @@ export class WorkScheduleService {
   const source=readWeek(row?.draft), week=this.normalize(source,branches);
   const allowedAttendance=new Set(people.filter(p=>c.allow("attendance_write")||(p.id===c.personId&&c.allow("attendance_self"))||(!!p.mainBranchId&&p.mainBranchId===c.active&&c.allow("attendance_branch"))).map(p=>p.id));
   const ids=new Set([...week.assignments.map(a=>a.staffId),...attendance.filter(a=>allowedAttendance.has(a.personId)).map(a=>a.personId)]);
-  return {weekStart:w,revision:row?.revision||0,week,branches:branches.filter(b=>b.isActive||week.assignments.some(a=>a.branchId===b.id)),
+  return {globalSelf:c.globalSelf,weekStart:w,revision:row?.revision||0,week,branches:branches.filter(b=>b.isActive||week.assignments.some(a=>a.branchId===b.id)),
    staff:people.filter(p=>p.isActive||ids.has(p.id)||p.id===c.personId).map(p=>({id:p.id,name:p.name,code:p.code,branchId:p.mainBranchId,isActive:p.isActive})),
    attendance:attendance.filter(a=>allowedAttendance.has(a.personId)),canAdmin:c.admin,active:c.active,rights:Object.fromEntries(["self", "request", "edit", "locked", "capacity", "approve", "people", "attendance_self", "attendance_branch", "attendance_write", "publish", "copy", "export"].map(k=>[k,c.allow(k)])),managedBranches:c.managed,myPersonId:c.personId,
    locked:locked(w),lockDate:cutoff(w),publishedAt:row?.publishedAt||null,hasDraft:!!row};
@@ -72,9 +101,22 @@ export class WorkScheduleService {
   const w=this.week(raw),c=await this.context(u);
   if(body?.publish!==undefined&&typeof body.publish!=='boolean')throw new BadRequestException('Giá trị công bố không hợp lệ.');
   await this.db.$transaction(async tx=>{
+   await tx.$executeRaw`SELECT pg_advisory_xact_lock(1970,hashtext(${w}::text))`;
    const [row,branches]=await Promise.all([tx.workScheduleWeek.findUnique({where:{weekStart:w}}),this.branches(tx)]);
-   this.checkRevision(row,body?.revision);
-   const old=this.normalize(readWeek(row?.draft),branches),next=this.normalize(body?.week,branches);
+   const old=this.normalize(readWeek(row?.draft),branches);
+   let next:Week;
+   if(body?.mineOnly===true){
+    if(!c.personId||!c.allow('self')||locked(w)||body.publish)throw new ForbiddenException('Không thể tự đăng ký tuần này.');
+    const mine=(a:Assignment)=>a.staffId===c.personId;
+    const current=old.assignments.filter(mine).map(key).sort();
+    if(JSON.stringify(current)!==JSON.stringify(body.baseKeys))throw new ConflictException('Ca của bạn đã thay đổi. Bấm Tải lại.');
+    const incoming=this.normalize(body.week,branches);
+    if(incoming.assignments.some(a=>!mine(a)))throw new ForbiddenException();
+    next=this.normalize({capacities:old.capacities,assignments:[...old.assignments.filter(a=>!mine(a)),...incoming.assignments]},branches);
+   }else{
+    this.checkRevision(row,body?.revision);
+    next=this.normalize(body?.week,branches);
+   }
    const d=delta(old.assignments,next.assignments),changed=[...d.added,...d.removed],changedBranches=[...new Set(changed.map(a=>a.branchId))];
    const capChanges=[...new Set([...Object.keys(old.capacities),...Object.keys(next.capacities)])].filter(b=>JSON.stringify(old.capacities[b])!==JSON.stringify(next.capacities[b]));
    if(!c.admin&&capChanges.some(id=>id!==c.active||!c.allow('capacity')))throw new ForbiddenException('Không có quyền chỉnh định biên.');

@@ -5,6 +5,8 @@ import { WorkScheduleService } from './work-schedule.service';
 @UseGuards(JwtGuard)
 export class WorkScheduleController {
  constructor(private service:WorkScheduleService){}
+ @Get('global-access') access(@Req() r:any){return this.service.access(r.user);}
+ @Put('global-access') toggle(@Req() r:any,@Body() b:any){return this.service.toggle(r.user,b?.enabled);}
  @Get('people') people(@Req() r:any){return this.service.people(r.user);}
  @Post('people') create(@Req() r:any,@Body() b:any){return this.service.person(r.user,b);}
  @Put('people/:id') update(@Req() r:any,@Param('id') id:string,@Body() b:any){return this.service.person(r.user,b,id);}
