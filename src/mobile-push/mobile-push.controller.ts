@@ -69,8 +69,8 @@ export class MobilePushController {
     try {
       const result = await this.mobilePushService.notifyReport(
         user.id,
-        "Trao đổi nội bộ",
-        "Thông báo thử từ THE 1970.",
+        "THE 1970 · Xem trước tin nhắn",
+        "Tin thử V4.1 · Nếu đọc được dòng này, bản xem trước đang bật.",
         { type: "internal_chat_test" },
         target.id,
       );

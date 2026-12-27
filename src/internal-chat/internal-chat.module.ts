@@ -33,7 +33,7 @@ import { MobilePushModule } from "../mobile-push/mobile-push.module";
 import { ChatPushService } from "./chat-push.service";
 import { ChatStorage } from "./storage";
 import { admin, allowed, can } from "./policy";
-import type { InternalRoom, Prisma } from "@prisma/client";
+import type { InternalPost, InternalRoom, Prisma } from "@prisma/client";
 function check(ok: unknown, msg = "Dữ liệu chưa hợp lệ."): asserts ok {
   if (!ok) throw new BadRequestException(msg);
 }
@@ -226,7 +226,14 @@ export class ChatController {
       merge(
         timer(0, 45000),
         this.updates.pipe(filter((id) => ids.has(id) || id === "@" + u.id)),
-      ).pipe(map(() => ({ data: "sync" }))),
+      ).pipe(
+        map((id) => ({
+          data:
+            req.query?.fast === "1" && typeof id === "string" && ids.has(id)
+              ? "sync:" + id
+              : "sync",
+        })),
+      ),
     ).pipe(
       takeUntil(
         merge(
@@ -432,6 +439,66 @@ export class ChatController {
       transfer: t.id,
     };
   }
+  // Only plain text takes this path. The UPDATE serializes room writers
+  // before IDs are assigned, including writes racing with membership changes.
+  private async texts(
+    r: InternalRoom,
+    u: any,
+    entries: { body: string; nonce: string }[],
+  ) {
+    const roomId = r.id,
+      author: string = u.id;
+    const rows = await this.db.$queryRaw<InternalPost[]>`
+      WITH locked AS (
+        UPDATE "InternalRoom" SET revision=revision+1
+        WHERE id=${roomId} AND kind=${r.kind}
+        AND "branchId" IS NOT DISTINCT FROM ${r.branchId}::text
+        AND "departmentId" IS NOT DISTINCT FROM ${r.departmentId}::text
+        AND (kind NOT IN ('dm','group') OR ${author}=ANY(members))
+        RETURNING id
+      )
+      INSERT INTO "InternalPost" ("roomId",author,name,nonce,body)
+      SELECT locked.id,${author},${u.name},e.val->>'nonce',e.val->>'body'
+      FROM locked CROSS JOIN jsonb_array_elements(${JSON.stringify(entries)}::jsonb)
+        WITH ORDINALITY AS e(val,idx) ORDER BY e.idx
+      ON CONFLICT ("roomId",author,nonce) DO NOTHING RETURNING *`;
+    const saved = new Map(rows.map((p) => [p.nonce, p]));
+    if (rows.length) {
+      this.updates.next(roomId);
+      for (const p of rows) this.push.dispatch(p);
+    }
+    if (rows.length !== entries.length) {
+      await this.room(u, roomId);
+      const old = await this.db.internalPost.findMany({
+        where: { roomId, author, nonce: { in: entries.map((e) => e.nonce) } },
+      });
+      for (const p of old) saved.set(p.nonce, p);
+    }
+    return entries.map((e) => {
+      const p = saved.get(e.nonce);
+      requireAccess(p);
+      return clean(p);
+    });
+  }
+
+  @Post(":id/texts")
+  async burst(@Req() req: any, @Param("id") id: string, @Body() b: any) {
+    const u = req.user;
+    requireAccess(b?.expectedAuthor === u.id && can(u, "internal_chat.send"));
+    check(
+      Array.isArray(b.items) && b.items.length >= 1 && b.items.length <= 12,
+    );
+    const entries = b.items.map((item: any) => {
+      const nonce = pick(item?.nonce),
+        body = pick(item?.body);
+      check(/^[a-zA-Z0-9-]{10,80}$/.test(nonce) && body && body.length <= 6000);
+      return { nonce, body };
+    });
+    const room = await this.room(u, id);
+    requireAccess(room.kind !== "notice" || admin(u));
+    return this.texts(room, u, entries);
+  }
+
   private async save(
     data: Prisma.InternalPostUncheckedCreateInput,
     report?: string,
@@ -559,6 +626,8 @@ export class ChatController {
         (body || ref || file || shift),
     );
     const reply = b.reply ? postId(b.reply) : null;
+    if (!reply && !file && !shift && !assignee && !ref)
+      return (await this.texts(r, u, [{ nonce, body }]))[0];
     if (reply)
       check(await this.db.internalPost.count({ where: { roomId, id: reply } }));
     const due = assignee ? new Date(pick(b.due)) : null;
