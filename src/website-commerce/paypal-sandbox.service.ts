@@ -41,22 +41,22 @@ export class PayPalSandboxService {
   private valid(intent:Intent,cfg:ReturnType<typeof config>) {
     if(intent.expiresAt<=Date.now() || intent.merchant!==cfg.merchant || intent.origin!==cfg.origin)throw new ConflictException("Sandbox session expired or configuration changed. Do not retry it.");
   }
-  async start(body:any,quote:(body:{items:Item[]})=>Promise<{currency:string;subtotal:number}>) {
+  async start(body:any) {
     const cfg=config(); authenticate(body?.testKey,cfg.key);
     const key=tokenKey(body?.requestToken), items=cart(body), fingerprint=sha(JSON.stringify(items));
-    const expected=body?.expectedSubtotal;
-    if(typeof expected!=="number"||!Number.isFinite(expected)||expected<=0||Math.abs(expected*100-Math.round(expected*100))>0.000001)throw new BadRequestException("Invalid expected USD price.");
+    // Sandbox price is server-owned and deliberately independent of the live catalogue pricing.
+    const cents=items.reduce((sum,item)=>sum+item.qty*100,0);
+    if(body?.expectedSubtotal!==cents/100)throw new ConflictException("Test amount changed. Refresh the cart.");
     let intent=await this.read(key);
     if(!intent) {
-      const priced=await quote({items});
-      const cents=Math.round(priced.subtotal*100);
-      if(priced.currency!=="USD" || !Number.isSafeInteger(cents) || cents<=0 || cents!==Math.round(expected*100))throw new ConflictException("USD price changed. Refresh the cart.");
+      const variants=await this.prisma.productVariant.findMany({where:{id:{in:items.map(item=>item.variantId)},status:"ACTIVE"},select:{id:true}});
+      if(variants.length!==items.length)throw new BadRequestException("One or more test items are no longer available.");
       const initial:Intent={reference:key.slice(prefix.length,prefix.length+30),cents,fingerprint,expiresAt:Date.now()+2*60*60*1000,merchant:cfg.merchant,origin:cfg.origin};
       const row=await this.prisma.systemSetting.upsert({where:{key},create:{key,value:initial,note:"PayPal sandbox only; not a sales order"},update:{}});
       intent=row.value as unknown as Intent;
     }
     this.valid(intent,cfg);
-    if(intent.fingerprint!==fingerprint||intent.cents!==Math.round(expected*100))throw new ConflictException("Cart changed; use a new test session.");
+    if(intent.fingerprint!==fingerprint||intent.cents!==cents)throw new ConflictException("Cart changed; use a new test session.");
     if(intent.captureId)return this.capture({requestToken:body.requestToken});
     if(intent.providerId&&intent.approvalUrl)return {status:"APPROVAL_REQUIRED",approvalUrl:intent.approvalUrl};
     const provider=new SandboxProvider(cfg.client,cfg.secret);
