@@ -6,21 +6,26 @@ import { createHash } from 'node:crypto';
 import sharp = require('sharp');
 import cloudinary from '../utils/cloudinary';
 import { codes, cosine, hashDistance, Candidate } from './match';
+import { SocialImageStorage, SocialStorageError, isFacebookImageUrl, isStoredSocialImage } from './social-image-storage';
+import type { Prisma } from '@prisma/client';
 const sha=(s:string)=>createHash('sha256').update(s).digest('hex');
 const photoHosts=(process.env.INSPIRATION_IMAGE_HOSTS||'fbcdn.net,fbsbx.com,res.cloudinary.com').split(',').map(s=>s.trim().toLowerCase()).filter(Boolean);
-function validImage(s:string){try{const u=new URL(s);return u.protocol==='https:'&&!u.username&&!u.password&&(!u.port||u.port==='443')&&photoHosts.some(h=>u.hostname===h||u.hostname.endsWith('.'+h));}catch{return false;}}
+function validImage(s:string){if(isStoredSocialImage(s))return true;try{const u=new URL(s);return u.protocol==='https:'&&!u.username&&!u.password&&(!u.port||u.port==='443')&&photoHosts.some(h=>u.hostname===h||u.hostname.endsWith('.'+h));}catch{return false;}}
 @Injectable()
 export class WebsiteInspirationService implements OnModuleInit,OnModuleDestroy {
+ private readonly socialStorage=new SocialImageStorage();
+ private nextR2RepairAt=0;
+ private socialIngestBudget=30;
  private stopRequested=false;
  private progress:{phase:string;total:number;processed:number;failed:number;current:string|null;startedAt:number;posts?:number;imported?:number;duplicates?:number;skipped?:number}|null=null;
  private busy=false; private job: string|null=null; private lastResult: unknown=null; private lastError: string|null=null; private timer?:ReturnType<typeof setInterval>; private log=new Logger(WebsiteInspirationService.name);
  constructor(private db:PrismaService,private catalog:WebsiteCatalogService){}
  onModuleInit(){this.timer=setInterval(()=>{void this.scheduleTick().catch(()=>this.log.warn('Inspiration scheduler failed'));},60_000);this.timer.unref?.();}
  private async cycle(){if(this.job)return;this.start('cycle');}
- start(kind:'sync'|'history'|'index'|'analyze'|'cycle'|'indexAll'|'analyzeAll'|'all'|'errors'|'one'|'reviewAll'|'indexOne'|'internal'|'detect'|'range'|'incremental'|'bulkPublish'|'bulkHide'|'internalAll'|'detectAll'|'postConvert',photoId?:string,options?:any){
+ start(kind:'sync'|'history'|'index'|'analyze'|'cycle'|'indexAll'|'analyzeAll'|'all'|'errors'|'one'|'reviewAll'|'indexOne'|'internal'|'detect'|'range'|'incremental'|'bulkPublish'|'bulkHide'|'internalAll'|'detectAll'|'postConvert'|'r2Repair',photoId?:string,options?:any){
   if(this.job||this.busy)throw new BadRequestException('Đang có tác vụ chạy');
   if(kind==='indexOne'&&!photoId)throw new BadRequestException('Thiếu ID sản phẩm');
-  this.job=kind;this.lastError=null;this.lastResult=null;this.progress=null;this.stopRequested=false;
+  this.job=kind;this.socialIngestBudget=Math.max(1,Math.min(100,Math.floor(Number(process.env.R2_SOCIAL_SYNC_ARCHIVE_LIMIT)||30)));this.lastError=null;this.lastResult=null;this.progress=null;this.stopRequested=false;
   void (async()=>{try{
    if(kind==='range'){
     const sync=await this.syncRange(options);
@@ -37,6 +42,7 @@ export class WebsiteInspirationService implements OnModuleInit,OnModuleDestroy {
    else if(kind==='detect')this.lastResult=await this.detect(options);
    else if(kind==='detectAll')this.lastResult=await this.detect({...options,all:true,autoDraft:false});
    else if(kind==='postConvert')this.lastResult=await this.convertPosts(options);
+   else if(kind==='r2Repair')this.lastResult=await this.repairSocialImages(options);
    else if(kind==='cycle'){const sync=await this.sync(false);const history=!this.stopRequested&&process.env.INSPIRATION_AUTO_HISTORY==='true'?await this.sync(true):null;const index=!this.stopRequested?await this.index():null;const analyze=!this.stopRequested?await this.analyze():null;this.lastResult={sync,history,index,analyze};}
    else if(kind==='all'){const index=await this.index(true);const analyze=!this.stopRequested?await this.analyze(true,undefined,'review'):null;this.lastResult={index,analyze,stopped:this.stopRequested};}
    else if(kind==='sync')this.lastResult=await this.incremental();
@@ -49,7 +55,7 @@ export class WebsiteInspirationService implements OnModuleInit,OnModuleDestroy {
  private beginProgress(phase:string,total:number){this.progress={phase,total,processed:0,failed:0,current:null,startedAt:Date.now()};}
  private tick(failed:boolean){if(this.progress){this.progress.processed++;if(failed)this.progress.failed++;this.progress.current=null;}}
  private errorReason(e:unknown){const m=e instanceof Error?e.message:'';return ['Image host not allowed','Image download failed','Image too large','Missing worker secret','Embedding worker failed','Invalid embedding'].includes(m)?m:e instanceof Error?e.name:'Unknown error';}
- onModuleDestroy(){if(this.timer)clearInterval(this.timer);}
+ onModuleDestroy(){if(this.timer)clearInterval(this.timer);this.socialStorage.destroy();}
  private config(){const page=process.env.FB_PAGE_ID||'',token=process.env.FB_PAGE_ACCESS_TOKEN||'',version=process.env.FB_GRAPH_VERSION||'';if(!/^\d+$/.test(page)||!token||!/^v\d+\.\d+$/.test(version))throw new ServiceUnavailableException('Cần FB_PAGE_ID, FB_PAGE_ACCESS_TOKEN, FB_GRAPH_VERSION trên backend');return {page,token,version};}
  private async graph(path:string,params:Record<string,string>){const {token,version}=this.config();const u=new URL(`https://graph.facebook.com/${version}/${path}`);for(const [k,v] of Object.entries(params))u.searchParams.set(k,v);const r=await fetch(u,{headers:{Authorization:`Bearer ${token}`},signal:AbortSignal.timeout(25000),redirect:'error'});const j:any=await r.json();if(!r.ok||j.error)throw new BadRequestException(`Meta API lỗi ${j.error?.code||r.status}; kiểm tra token/quyền Page`);return j;}
  private async bytes(url:string){if(!validImage(url))throw Error('Image host not allowed');const r=await fetch(url,{redirect:'error',signal:AbortSignal.timeout(15000)});if(!r.ok||!r.body)throw Error('Image download failed');const reader=r.body.getReader();let n=0;const chunks:Uint8Array[]=[];try{while(true){const {value,done}=await reader.read();if(done)break;n+=value.length;if(n>12*1024*1024)throw Error('Image too large');chunks.push(value);}}finally{await reader.cancel().catch(()=>{});}return Buffer.concat(chunks);}
@@ -69,7 +75,7 @@ export class WebsiteInspirationService implements OnModuleInit,OnModuleDestroy {
   for(const t of batch){if(this.stopRequested)break;this.progress!.current=t.name;let error=false;try{const f=await this.features(t.url);await this.db.inspirationIndex.upsert({where:{id:t.id},create:{id:t.id,listingId:t.listingId,imageUrl:t.url,fingerprint:f.fingerprint,vector:f.vector},update:{fingerprint:f.fingerprint,vector:f.vector}});added++;}catch(e){error=true;failed++;const reason=this.errorReason(e);if(failures.length<100)failures.push({id:t.id,reason});this.log.warn(`Index ${t.id.slice(0,12)}: ${reason}`);}this.tick(error);}
   return {added,failed,remaining:tasks.length-added,failures,stopped:this.stopRequested};
  });}
- async sync(history:boolean){return this.exclusive(async()=>{const {page}=this.config();const state=await this.db.inspirationSyncState.upsert({where:{id:page},create:{id:page},update:{}});if(history&&state.completed)return {imported:0,completed:true};const params:Record<string,string>={fields:'id,message,created_time,permalink_url,attachments{media_type,media,target,subattachments.limit(100){media_type,media,target}}',limit:'10'};if(history&&state.cursor)params.after=state.cursor;const result=await this.graph(page+'/published_posts',params);let imported=0;for(const post of result.data||[]){const collect=(a:any):any[]=>a?.subattachments?.data?.length?a.subattachments.data.flatMap(collect):[a];const attachments=(post.attachments?.data||[]).flatMap(collect);for(const a of attachments){const url=a?.media?.image?.src;if(a.media_type!=='photo'||typeof url!=='string'||!validImage(url))continue;const id=sha(page+'|'+post.id+'|'+(a.target?.id||new URL(url).pathname));const current=await this.db.inspirationPhoto.findUnique({where:{id}});await this.db.inspirationPhoto.upsert({where:{id},create:{id,postId:post.id,imageUrl:url,caption:String(post.message||''),permalink:String(post.permalink_url||''),postedAt:new Date(post.created_time)},update:{imageUrl:url,caption:String(post.message||''),permalink:String(post.permalink_url||'')}});if(!current)imported++;}}const next=result.paging?.next?result.paging?.cursors?.after:null;await this.db.inspirationSyncState.update({where:{id:page},data:{lastSync:new Date(),...(history?{cursor:next,completed:!next}:{})}});return {imported,completed:history?!next:false};});}
+ async sync(history:boolean){return this.exclusive(async()=>{const {page}=this.config();const state=await this.db.inspirationSyncState.upsert({where:{id:page},create:{id:page},update:{}});if(history&&state.completed)return {imported:0,completed:true};const params:Record<string,string>={fields:'id,message,created_time,permalink_url,attachments{media_type,media,target,subattachments.limit(100){media_type,media,target}}',limit:'10'};if(history&&state.cursor)params.after=state.cursor;const result=await this.graph(page+'/published_posts',params);const {imported}=await this.ingest(page,result);const next=result.paging?.next?result.paging?.cursors?.after:null;await this.db.inspirationSyncState.update({where:{id:page},data:{lastSync:new Date(),...(history?{cursor:next,completed:!next}:{})}});return {imported,completed:history?!next:false};});}
  async analyze(all=false,photoId?:string,selection:'pending'|'errors'|'review'='pending',dateWindow?:{from:Date;to:Date}){return this.exclusive(async()=>{
   const [rows,index,photos]=await Promise.all([this.listings(),this.db.inspirationIndex.findMany({where:{NOT:{listingId:{startsWith:"internal:"}}}}),this.db.inspirationPhoto.findMany({where:photoId?{id:photoId}:selection==='errors'?{status:'ERROR'}:selection==='review'?{OR:[{status:'PENDING'},{status:'REVIEW'},{status:'ERROR'}]}:{status:'PENDING',...(dateWindow?{postedAt:{gte:dateWindow.from,lt:dateWindow.to}}:{})},...(all?{}:{take:10}),orderBy:[{postedAt:dateWindow?'asc':'desc'},{id:'desc'}]})]);
   if(photoId&&!photos.length)throw new BadRequestException('Không tìm thấy ảnh');
@@ -89,9 +95,140 @@ export class WebsiteInspirationService implements OnModuleInit,OnModuleDestroy {
  private async putSetting(key:string,value:any){await this.db.systemSetting.upsert({where:{key:'inspiration.v7.'+key},create:{key:'inspiration.v7.'+key,value},update:{value}});}
  async automation(){const x=await this.setting('automation');return {enabled:x.enabled===true,hours:[1,3,6,12,24,48].includes(x.hours)?x.hours:24,analyze:x.analyze!==false,publish:x.publish===true,detect:x.detect!==false,draft:x.draft===true,lastAttempt:x.lastAttempt||null};}
  async saveAutomation(b:any){if(this.job||this.busy)throw new BadRequestException('Đang xử lý');const old=await this.automation();const next={enabled:b?.enabled===true,hours:[1,3,6,12,24,48].includes(Number(b?.hours))?Number(b.hours):24,analyze:b?.analyze===true,publish:b?.publish===true,detect:b?.detect===true,draft:b?.draft===true,lastAttempt:old.lastAttempt};await this.putSetting('automation',next);return next;}
- private async scheduleTick(){if(this.job||this.busy)return;const a=await this.automation();if(!a.enabled||Date.now()-Date.parse(a.lastAttempt||'1970-01-01')<a.hours*3600000)return;this.start('incremental');}
+ private async scheduleTick(){
+  if(this.job||this.busy)return;
+  const a=await this.automation();
+  if(this.job||this.busy)return;
+  if(a.enabled&&Date.now()-Date.parse(a.lastAttempt||'1970-01-01')>=a.hours*3600000){this.start('incremental');return;}
+  if(process.env.R2_SOCIAL_BACKFILL_ENABLED!=='false'&&this.socialStorage.ready()&&Date.now()>=this.nextR2RepairAt){
+   this.start('r2Repair',undefined,{automatic:true});
+  }
+ }
  private range(b:any){const f=String(b?.from||''),t=String(b?.to||'');const parse=(x:string)=>{if(!/^\d{4}-\d{2}-\d{2}$/.test(x))throw new BadRequestException('Ngày không hợp lệ');const d=new Date(x+'T00:00:00+07:00');if(!Number.isFinite(+d)||new Date(+d+7*3600000).toISOString().slice(0,10)!==x)throw new BadRequestException('Ngày không hợp lệ');return d;};const from=parse(f),to=new Date(+parse(t)+86400000);if(+from>=+to)throw new BadRequestException('Khoảng ngày không hợp lệ');return {from,to};}
- private async ingest(page:string,result:any){let imported=0,duplicates=0,skipped=0;for(const post of result.data||[]){const collect=(a:any):any[]=>a?.subattachments?.data?.length?a.subattachments.data.flatMap(collect):[a];const attachments=(post.attachments?.data||[]).flatMap(collect);for(const a of attachments){const url=a?.media?.image?.src;if(a.media_type!=='photo'||typeof url!=='string'||!validImage(url)){skipped++;continue;}const id=sha(page+'|'+post.id+'|'+(a.target?.id||new URL(url).pathname));const current=await this.db.inspirationPhoto.findUnique({where:{id}});await this.db.inspirationPhoto.upsert({where:{id},create:{id,postId:post.id,imageUrl:url,caption:String(post.message||''),permalink:String(post.permalink_url||''),postedAt:new Date(post.created_time)},update:{imageUrl:url,caption:String(post.message||''),permalink:String(post.permalink_url||'')}});if(!current)imported++;else duplicates++;}} return {imported,duplicates,skipped};}
+ private collectFacebookAttachments(post:any):any[]{
+  const collect=(a:any):any[]=>a?.subattachments?.data?.length?a.subattachments.data.flatMap(collect):[a];
+  return (post.attachments?.data||[]).flatMap(collect);
+ }
+ private async ingest(page:string,result:any){
+  let imported=0,duplicates=0,skipped=0;
+  for(const post of result.data||[]){
+   for(const a of this.collectFacebookAttachments(post)){
+    const url=a?.media?.image?.src;
+    if(a.media_type!=='photo'||typeof url!=='string'||!validImage(url)){skipped++;continue;}
+    const id=sha(page+'|'+post.id+'|'+(a.target?.id||new URL(url).pathname));
+    const current=await this.db.inspirationPhoto.findUnique({where:{id},select:{id:true,imageUrl:true}});
+    let chosen=current&&!isFacebookImageUrl(current.imageUrl)?current.imageUrl:url;
+    if(isFacebookImageUrl(chosen)&&isFacebookImageUrl(url)&&this.socialStorage.ready()&&this.socialIngestBudget>0){
+     this.socialIngestBudget--;
+     try{chosen=await this.socialStorage.archive(id,()=>this.bytes(url));}
+     catch(e){if(e instanceof SocialStorageError)this.log.warn('Social R2 temporarily unavailable; retry via repair job');}
+    }
+    const metadata={caption:String(post.message||''),permalink:String(post.permalink_url||'')};
+    const saved=await this.db.inspirationPhoto.upsert({where:{id},create:{id,postId:post.id,imageUrl:chosen,...metadata,postedAt:new Date(post.created_time)},update:metadata,select:{imageUrl:true}});
+    // A sync must never overwrite an archived image, even if another job saved it concurrently.
+    if(isFacebookImageUrl(saved.imageUrl)&&saved.imageUrl!==chosen){
+     await this.db.inspirationPhoto.updateMany({where:{id,imageUrl:saved.imageUrl},data:{imageUrl:chosen}});
+    }
+    if(!current)imported++;else duplicates++;
+   }
+  }
+  return {imported,duplicates,skipped};
+ }
+ private socialLegacyWhere():Prisma.InspirationPhotoWhereInput{
+  return {OR:[{imageUrl:{contains:'fbcdn.net/'}},{imageUrl:{contains:'fbsbx.com/'}}]};
+ }
+ async socialR2Status(){
+  const legacy=this.socialLegacyWhere();
+  const [remaining,published,state]=await Promise.all([
+   this.db.inspirationPhoto.count({where:legacy}),
+   this.db.inspirationPhoto.count({where:{AND:[legacy,{visible:true,status:'APPROVED'}]}}),
+   this.setting('r2Repair'),
+  ]);
+  return {configured:this.socialStorage.configured(),automatic:process.env.R2_SOCIAL_BACKFILL_ENABLED!=='false',remaining,published,job:this.job,state};
+ }
+ private async freshSocialSources(postId:string){
+  const {page}=this.config();
+  if(!/^\d+(?:_\d+)?$/.test(postId))throw new BadRequestException('Post ID không hợp lệ');
+  const post=await this.graph(postId,{fields:'attachments{media_type,media,target,subattachments.limit(100){media_type,media,target}}'});
+  const ids=new Map<string,string>();
+  const names=new Map<string,string|null>();
+  for(const a of this.collectFacebookAttachments(post)){
+   const url=a?.media?.image?.src;
+   if(a.media_type!=='photo'||typeof url!=='string'||!isFacebookImageUrl(url))continue;
+   const path=new URL(url).pathname;
+   const target=String(a.target?.id||'');
+   if(target)ids.set(sha(page+'|'+postId+'|'+target),url);
+   ids.set(sha(page+'|'+postId+'|'+path),url);
+   const name=path.split('/').pop()||'';
+   if(/^\d+_\d+_\d+_[a-z]\.(jpg|jpeg|png|webp)$/i.test(name)){
+    if(!names.has(name))names.set(name,url);
+    else if(names.get(name)!==url)names.set(name,null);
+   }
+  }
+  return {ids,names};
+ }
+ private async repairSocialImages(options:any){
+  if(!this.socialStorage.configured())throw new ServiceUnavailableException('Cần R2_SOCIAL_BUCKET và R2_SOCIAL_PUBLIC_BASE_URL cùng thông tin R2');
+  const interval=Math.max(1,Math.min(30,Math.floor(Number(process.env.R2_SOCIAL_BACKFILL_INTERVAL_MINUTES)||2)))*60000;
+  this.nextR2RepairAt=Date.now()+interval;
+  const batch=Math.max(1,Math.min(50,Math.floor(Number(process.env.R2_SOCIAL_BACKFILL_BATCH)||20)));
+  const previous=await this.setting('r2Repair');
+  if(options?.automatic&&Number(previous.nextAt)>Date.now()){
+   this.nextR2RepairAt=Number(previous.nextAt);return {waiting:true,nextAt:new Date(this.nextR2RepairAt).toISOString()};
+  }
+  let phase: 'public'|'other'=options?.reset===true?'public':previous.phase==='other'?'other':'public';
+  let postId=options?.reset===true?'':String(previous.postId||'');
+  let photoId=options?.reset===true?'':String(previous.photoId||'');
+  let totalSaved=Number(previous.totalSaved)||0;
+  let sweepFailed=options?.reset===true?0:Number(previous.sweepFailed)||0;
+  let saved=0,failed=0,attempted=0,complete=false,blocked=false;
+  const failures:{id:string;reason:string}[]=[];
+  const cache=new Map<string,Promise<Awaited<ReturnType<WebsiteInspirationService['freshSocialSources']>>>>();
+  const started=Date.now();
+  let rows:{id:string;postId:string;imageUrl:string}[]=[];
+  for(let pass=0;pass<2;pass++){
+   const scope:Prisma.InspirationPhotoWhereInput=phase==='public'?{visible:true,status:'APPROVED'}:{OR:[{visible:false},{status:{not:'APPROVED'}}]};
+   const cursor:Prisma.InspirationPhotoWhereInput=postId?{OR:[{postId:{lt:postId}},{postId,id:{gt:photoId}}]}:{};
+   rows=await this.db.inspirationPhoto.findMany({where:{AND:[this.socialLegacyWhere(),scope,cursor]},select:{id:true,postId:true,imageUrl:true},orderBy:[{postId:'desc'},{id:'asc'}],take:batch});
+   if(rows.length)break;
+   if(phase==='public'){phase='other';postId='';photoId='';}
+   else {complete=true;phase='public';postId='';photoId='';break;}
+  }
+  this.beginProgress('r2Repair',rows.length);
+  for(const row of rows){
+   if(this.stopRequested||Date.now()-started>60000)break;
+   if(!isFacebookImageUrl(row.imageUrl)){postId=row.postId;photoId=row.id;continue;}
+   attempted++;if(this.progress)this.progress.current=row.id;
+   try{
+    const url=await this.socialStorage.archive(row.id,async()=>{
+     let pending=cache.get(row.postId);
+     if(!pending){pending=this.freshSocialSources(row.postId);cache.set(row.postId,pending);}
+     const fresh=await pending;
+     const originalName=new URL(row.imageUrl).pathname.split('/').pop()||'';
+     const source=fresh.ids.get(row.id)||fresh.names.get(originalName);
+     if(!source)throw new BadRequestException('Không xác định đúng ảnh trong bài Facebook');
+     return this.bytes(source);
+    });
+    const result=await this.db.inspirationPhoto.updateMany({where:{id:row.id,imageUrl:row.imageUrl},data:{imageUrl:url}});
+    saved+=result.count;totalSaved+=result.count;
+    this.tick(false);
+   }catch(e){
+    failed++;const reason=e instanceof SocialStorageError?'R2 chưa sẵn sàng':e instanceof BadRequestException?e.message:this.errorReason(e);
+    if(failures.length<20)failures.push({id:row.id,reason});
+    this.tick(true);
+    // Do not skip the cursor on a systemic storage or Page-token failure.
+    if(e instanceof SocialStorageError||/Meta API lỗi (190|10|200|4|17|32|613|80001)(;|$)/.test(reason)){blocked=true;break;}
+    sweepFailed++;
+   }
+   postId=row.postId;photoId=row.id;
+  }
+  const nextAt=blocked?Date.now()+300000:complete?Date.now()+(sweepFailed>0?60:30)*60000:Date.now()+interval;
+  this.nextR2RepairAt=nextAt;
+  const state={phase,postId,photoId,totalSaved,sweepFailed:complete?0:sweepFailed,lastSweepFailed:complete?sweepFailed:previous.lastSweepFailed??null,nextAt,lastRun:new Date().toISOString(),lastBatch:{attempted,saved,failed,blocked,failures}};
+  await this.putSetting('r2Repair',state);
+  this.log.log('Social R2 repair: '+JSON.stringify({attempted,saved,failed,complete,blocked}));
+  return {attempted,saved,failed,complete,blocked,stopped:this.stopRequested,nextAt:new Date(nextAt).toISOString(),failures};
+ }
  private async windowSync(key:string,from:Date,to:Date,limit:number,pages:number){const {page}=this.config();const id=page+':v7:'+key;const state=await this.db.inspirationSyncState.upsert({where:{id},create:{id},update:{}});if(state.completed)return {imported:0,duplicates:0,skipped:0,posts:0,completed:true,pages:0,alreadyCompleted:true};let cursor=state.cursor,imported=0,duplicates=0,skipped=0,posts=0,done=false,count=0;this.beginProgress('sync',pages);if(this.progress)Object.assign(this.progress,{posts,imported,duplicates,skipped});for(;count<pages&&!this.stopRequested;count++){const params:Record<string,string>={fields:'id,message,created_time,permalink_url,attachments{media_type,media,target,subattachments.limit(100){media_type,media,target}}',limit:String(limit),since:String(Math.floor(+from/1000)),until:String(Math.floor(+to/1000))};if(cursor)params.after=cursor;if(this.progress)this.progress.current='Đang tải lượt '+(count+1)+' từ Facebook';const result=await this.graph(page+'/published_posts',params);const data=(result.data||[]).filter((post:any)=>{const t=Date.parse(post.created_time);return t>=+from&&t<+to;});const stats=await this.ingest(page,{...result,data});posts+=data.length;imported+=stats.imported;duplicates+=stats.duplicates;skipped+=stats.skipped;if(this.progress)Object.assign(this.progress,{posts,imported,duplicates,skipped});this.tick(false);const next=result.paging?.next?result.paging?.cursors?.after:null;if(result.paging?.next&&(!next||next===cursor))throw new BadRequestException('Facebook không trả cursor tiếp theo hợp lệ');cursor=next||null;done=!cursor;await this.db.inspirationSyncState.update({where:{id},data:{cursor,completed:done,lastSync:new Date()}});if(done){count++;break;}}return {imported,duplicates,skipped,posts,completed:done,pages:count,stopped:this.stopRequested};}
  private async syncRange(b:any){const {from,to}=this.range(b);const limit=[10,20,50,100].includes(Number(b?.limit))?Number(b.limit):20;const key='range:'+from.toISOString()+':'+to.toISOString();if(b?.reset===true){const {page}=this.config();await this.db.inspirationSyncState.deleteMany({where:{id:page+':v7:'+key}});}return this.windowSync(key,from,to,limit,b?.all===true?100:1);}
  private async incremental(){
