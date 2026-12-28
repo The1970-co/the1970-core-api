@@ -1,3 +1,5 @@
+import { PayPalSandboxService } from "./paypal-sandbox.service";
+import { PayPalSandboxController } from "./paypal-sandbox.controller";
 import { CustomerJwtGuard } from "../storefront/customer-jwt.guard";
 import { PayosService } from "./payos.service";
 import { Module } from "@nestjs/common";
@@ -9,7 +11,7 @@ import { WebsiteCommerceService } from "./website-commerce.service";
 
 @Module({
   imports: [PrismaModule, WebsiteSettingsModule, ShipmentModule],
-  controllers: [WebsiteCommerceController],
-  providers: [WebsiteCommerceService, CustomerJwtGuard, PayosService],
+  controllers: [WebsiteCommerceController, PayPalSandboxController],
+  providers: [WebsiteCommerceService, CustomerJwtGuard, PayosService, PayPalSandboxService],
 })
 export class WebsiteCommerceModule {}

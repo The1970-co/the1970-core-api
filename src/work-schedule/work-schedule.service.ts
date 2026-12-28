@@ -1,6 +1,6 @@
 import { Injectable, BadRequestException, ForbiddenException, ConflictException, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
-import { normalCapacity, isMonday, locked, cutoff, readWeek, normalizeWeek, validateChanges, delta, Week, Assignment, Branch, key } from './work-schedule.logic';
+import { firstOpenWeek, checkTimes, Times, normalCapacity, isMonday, locked, cutoff, readWeek, normalizeWeek, validateChanges, delta, Week, Assignment, Branch, key } from './work-schedule.logic';
 const roles=(u:any)=>[u?.role,...(Array.isArray(u?.roles)?u.roles:[])].map(r=>String(r).toLowerCase().replace(/_/g,'-'));
 const idOf=(u:any)=>String(u?.id||u?.sub||'');
 const isManager=(r:string)=>['branch-manager','manager'].includes(r.toLowerCase().replace(/_/g,'-'));
@@ -67,21 +67,49 @@ export class WorkScheduleService {
  }
  private canManage(c:Context,ids:string[]){return c.admin||(ids.length>0&&ids.every(id=>c.managed.includes(id)));}
  private capacityKey='work_schedule.capacity.v1';
- private async branches(db:any):Promise<Branch[]>{
+ private timeKey='work_schedule.hours.v1:';
+ private async branches(db:any,w=firstOpenWeek()):Promise<Branch[]>{
+  const effective=firstOpenWeek();
   const list:Branch[]=await db.branch.findMany({select:{id:true,name:true,isActive:true},orderBy:{name:'asc'}});
   const saved=await db.systemSetting.findUnique({where:{key:this.capacityKey}});
-  return list.map(b=>({...b,defaultCapacity:saved?.value?.[b.id]??normalCapacity(b)}));
+  const at=async(date:string)=>(await db.systemSetting.findFirst({where:{key:{startsWith:this.timeKey,lte:this.timeKey+date}},orderBy:{key:'desc'}}))?.value||{};
+  const defaults=await at(effective),current=w>=effective?defaults:await at(w);
+  return list.map(b=>({...b,effective,times:current[b.id],defaults:defaults[b.id],defaultCapacity:saved?.value?.[b.id]??normalCapacity(b)}));
  }
  async setDefaults(u:any,body:any){
   const c=await this.context(u);
   if(!c.admin)throw new ForbiddenException();
-  const list=await this.branches(this.db);
-  const values=this.normalize({assignments:[],capacities:body?.capacities},list).capacities;
-  if(list.some(b=>b.isActive&&!values[b.id]))throw new BadRequestException('Thiếu cấu hình chi nhánh. Tải lại.');
-  const value=json(Object.fromEntries(list.map(b=>[b.id,values[b.id]||b.defaultCapacity])));
-  const key=this.capacityKey;
-  await this.db.systemSetting.upsert({where:{key},create:{key,value},update:{value}});
-  return {ok:true};
+  return this.db.$transaction(async tx=>{
+   await tx.$executeRaw`SELECT pg_advisory_xact_lock(1970,2900)`;
+   const effective=firstOpenWeek(),list=await this.branches(tx,effective);
+   const values=this.normalize({assignments:[],capacities:body?.capacities},list).capacities;
+   if(list.some(b=>b.isActive&&!values[b.id]))throw new BadRequestException('Thiếu cấu hình chi nhánh. Tải lại.');
+   if(body.times){
+    if(body.effective!==effective)throw new ConflictException('Tuần áp dụng đã đổi. Tải lại lịch.');
+    const times:Record<string,Times>={};
+    for(const b of list){
+     if(!b.isActive){if(b.times)times[b.id]=b.times;continue}
+     try{times[b.id]=checkTimes(b,body.times[b.id])}catch(e:any){throw new BadRequestException(e.message)}
+    }
+    const updated=list.map(b=>({...b,times:times[b.id],defaultCapacity:values[b.id]||b.defaultCapacity}));
+    const rows=await tx.workScheduleWeek.findMany({where:{weekStart:{gte:effective}},select:{weekStart:true,draft:true,published:true}});
+    for(const row of rows){
+     const recalc=(raw:any)=>{
+      const week=this.normalize(readWeek(raw),updated);
+      try{validateChanges({assignments:[],capacities:{}},week,updated)}
+      catch(e:any){throw new BadRequestException('Tuần '+row.weekStart+' · '+e.message)}
+      return json(week);
+     };
+     await tx.workScheduleWeek.update({where:{weekStart:row.weekStart},data:{draft:recalc(row.draft),...(row.published?{published:recalc(row.published)}:{}),revision:{increment:1}}});
+    }
+    const key=this.timeKey+effective,value=json(times);
+    await tx.systemSetting.upsert({where:{key},create:{key,value},update:{value}});
+   }
+   const value=json(Object.fromEntries(list.map(b=>[b.id,values[b.id]||b.defaultCapacity])));
+   const key=this.capacityKey;
+   await tx.systemSetting.upsert({where:{key},create:{key,value},update:{value}});
+   return {ok:true};
+  },{timeout:15000});
  }
  private normalize(raw:any,branches:Branch[]):Week{try{return normalizeWeek(raw,branches);}catch(e:any){throw new BadRequestException(e.message);}}
  private validate(old:Week,next:Week,branches:Branch[]){try{validateChanges(old,next,branches);}catch(e:any){throw new BadRequestException(e.message);}}
@@ -101,7 +129,7 @@ export class WorkScheduleService {
  async get(u:any,raw:unknown){
   const w=this.week(raw),c=await this.context(u);
   const [row,branches,people,attendance]=await Promise.all([
-   this.db.workScheduleWeek.findUnique({where:{weekStart:w}}),this.branches(this.db),
+   this.db.workScheduleWeek.findUnique({where:{weekStart:w}}),this.branches(this.db,w),
    this.db.workSchedulePerson.findMany({orderBy:{name:'asc'}}),
    this.db.workScheduleAttendance.findMany({where:{weekStart:w},select:{personId:true,minutes:true}})
   ]);
@@ -117,11 +145,13 @@ export class WorkScheduleService {
   const w=this.week(raw),c=await this.context(u);
   if(body?.publish!==undefined&&typeof body.publish!=='boolean')throw new BadRequestException('Giá trị công bố không hợp lệ.');
   await this.db.$transaction(async tx=>{
+   await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(1970,2900)`;
    await tx.$executeRaw`SELECT pg_advisory_xact_lock(1970,hashtext(${w}::text))`;
-   const [row,branches]=await Promise.all([tx.workScheduleWeek.findUnique({where:{weekStart:w}}),this.branches(tx)]);
+   const [row,branches]=await Promise.all([tx.workScheduleWeek.findUnique({where:{weekStart:w}}),this.branches(tx,w)]);
    const old=this.normalize(readWeek(row?.draft),branches);
    let next:Week;
    if(body?.mineOnly===true){
+    if(body.timing!==undefined&&body.timing!==JSON.stringify(branches.filter(b=>b.isActive).map(b=>[b.id,b.times||null]).sort()))throw new ConflictException('Giờ ca đã thay đổi. Tải lại lịch.');
     if(!c.personId||!c.allow('self')||locked(w)||body.publish)throw new ForbiddenException('Không thể tự đăng ký tuần này.');
     const mine=(a:Assignment)=>a.staffId===c.personId;
     const current=old.assignments.filter(mine).map(key).sort();
@@ -178,7 +208,7 @@ export class WorkScheduleService {
   if(!c.personId||!locked(w))throw new BadRequestException('Chỉ gửi yêu cầu cho lịch đã khóa và có tài khoản liên kết.');
   const reason=str(body?.reason,500);if(!reason)throw new BadRequestException('Nhập lý do đổi ca.');
   await this.db.$transaction(async tx=>{
-   const [row,branches]=await Promise.all([tx.workScheduleWeek.findUnique({where:{weekStart:w}}),this.branches(tx)]);
+   const [row,branches]=await Promise.all([tx.workScheduleWeek.findUnique({where:{weekStart:w}}),this.branches(tx,w)]);
    this.checkRevision(row,body?.revision);
    const old=this.normalize(readWeek(row?.draft),branches),next=this.normalize(body?.week,branches);
    const d=delta(old.assignments,next.assignments),changes=[...d.added,...d.removed];
@@ -225,7 +255,7 @@ export class WorkScheduleService {
    const updated=await tx.workScheduleRequest.updateMany({where:{id,status:'PENDING'},data:{status:action==='APPROVE'?'APPROVED':action==='REJECT'?'REJECTED':'CANCELLED',decisionBy:c.id,decisionAt:new Date()}});
    if(!updated.count)throw new ConflictException('Yêu cầu đã xử lý.');
    if(action!=='APPROVE')return;
-   const [row,branches,person]=await Promise.all([tx.workScheduleWeek.findUnique({where:{weekStart:r.weekStart}}),this.branches(tx),tx.workSchedulePerson.findUnique({where:{id:r.personId}})]);
+   const [row,branches,person]=await Promise.all([tx.workScheduleWeek.findUnique({where:{weekStart:r.weekStart}}),this.branches(tx,r.weekStart),tx.workSchedulePerson.findUnique({where:{id:r.personId}})]);
    if(!person?.isActive||person.accountId!==r.requesterId)throw new ConflictException('Nhân viên liên kết đã thay đổi. Từ chối yêu cầu và tạo lại.');
    // Merge only requested delta, never overwrite someone else's unrelated changes.
    const old=this.normalize(readWeek(row?.draft),branches),proposal=r.proposal as unknown as {added:Assignment[];removed:Assignment[]};

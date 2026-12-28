@@ -3,11 +3,13 @@ export type Shift=typeof shifts[number];
 export type Assignment={day:number;branchId:string;staffId:string;shift:Shift;overtime:boolean;minutes:number};
 export type Capacity={min:number;max:number};
 export type Week={assignments:Assignment[];capacities:Record<string,Capacity>};
-export type Branch={id:string;name:string;isActive:boolean;defaultCapacity?:Capacity};
+export type Times=Partial<Record<Shift,[number,number]>>;
+export type Branch={times?:Times;defaults?:Times;effective?:string;id:string;name:string;isActive:boolean;defaultCapacity?:Capacity};
 export const emptyWeek=():Week=>({assignments:[],capacities:{}});
 export const norm=(s:string)=>s.normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/đ/gi,'d').toUpperCase().replace(/[^A-Z0-9]/g,'');
 export const isQO=(b:Branch)=>norm(b.id)==='QO'||norm(b.id).includes('QUOCOAI')||norm(b.name).includes('QUOCOAI')||norm(b.name)==='QO';
 export function range(b:Branch,s:Shift):[number,number]|null{
+  if(b.times?.[s])return b.times[s]!;
   if(s==='S')return [480,720];
   if(s==='C')return [720,isQO(b)?1050:1080];
   if(s==='T')return [isQO(b)?1050:1080,1320];
@@ -68,4 +70,23 @@ export function validateChanges(old:Week,next:Week,branches:Branch[]){
   const n=coverage(next),prev=coverage(old),limit=cap(next,b).max;
   if(n>limit&&(n>prev||limit<cap(old,b).max))throw Error(b.name+' '+s+' ngày '+(day+1)+': tối đa '+limit+' người (Full tính vào sáng và chiều).');
  }
+}
+
+export function firstOpenWeek(){
+ const now=vnToday();
+ const day=new Date(now+'T00:00:00Z').getUTCDay();
+ return addDays(now,day===0?8:day===6?9:8-day);
+}
+export function checkTimes(b:Branch,raw:any):Times{
+ const result:Times={};
+ for(const k of shifts){
+  if(k==='F'&&!isQO(b))continue;
+  const t=raw?.[k];
+  if(!Array.isArray(t)||t.length!==2||!t.every(Number.isInteger)||t[0]<0||t[1]>1439||t[0]>=t[1])
+    throw Error(b.name+' · Giờ kết thúc phải sau giờ bắt đầu trong cùng ngày.');
+  result[k]=[t[0],t[1]];
+ }
+ if(result.S![1]>result.C![0]||result.C![1]>result.T![0])throw Error(b.name+' · Ca sáng, chiều và tối phải theo thứ tự và không chồng giờ.');
+ if(result.F&&(!overlaps(result.F,result.S!)||!overlaps(result.F,result.C!)||result.F[1]>result.T![0]))throw Error(b.name+' · Ca Full phải nằm trong cả khung sáng và chiều, không trùng ca tối.');
+ return result;
 }
