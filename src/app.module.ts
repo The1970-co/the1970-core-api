@@ -1,3 +1,4 @@
+import { UsMarketModule } from "./us-market/us-market.module";
 import { Module } from "@nestjs/common";
 import { WorkScheduleModule } from "./work-schedule/work-schedule.module";
 import { PrismaModule } from "./prisma/prisma.module";
@@ -98,6 +99,7 @@ import { InternalChatModule } from "./internal-chat/internal-chat.module";
     WebsiteNavigationModule,
     WebsiteSettingsModule,
     WebsiteCommerceModule,
+    UsMarketModule,
     BusinessReportModule,
     WebsiteInspirationModule,
   ],

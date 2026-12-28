@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Post, Req, UseGuards } from "@nestjs/common";
+import { Body, Controller, Get, Param, Post, Query, Req, UseGuards } from "@nestjs/common";
 import type { Request } from "express";
 import { CustomerJwtGuard } from "./customer-jwt.guard";
 import { StorefrontService } from "./storefront.service";
@@ -10,8 +10,8 @@ export class StorefrontController {
     return { userAgent: String(req.headers["user-agent"] || ""), ipAddress: String(req.headers["x-forwarded-for"] || req.socket.remoteAddress || "").split(",")[0].trim() };
   }
 
-  @Get("products") listProducts() { return this.service.listProducts(); }
-  @Get("products/:slug") getProduct(@Param("slug") slug: string) { return this.service.getProduct(slug); }
+  @Get("products") listProducts(@Query("market") market:string) { return this.service.listProducts(market==="INTERNATIONAL"?"INTERNATIONAL":"VN"); }
+  @Get("products/:slug") getProduct(@Param("slug") slug: string,@Query("market") market:string) { return this.service.getProduct(slug,market==="INTERNATIONAL"?"INTERNATIONAL":"VN"); }
 
   @Post("auth/register") register(@Body() body: any, @Req() req: Request) { return this.service.register(body, this.meta(req)); }
   @Post("auth/login") login(@Body() body: any, @Req() req: Request) { return this.service.login(body, this.meta(req)); }

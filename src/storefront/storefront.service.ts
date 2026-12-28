@@ -25,12 +25,12 @@ export class StorefrontService {
   private hashToken(value: string) { return createHash("sha256").update(value).digest("hex"); }
   private money(value: unknown) { const n = Number(value || 0); return Number.isFinite(n) ? Math.round(n) : 0; }
 
-  async listProducts() {
-    return this.websiteCatalog.publicList("VN");
+  async listProducts(market: "VN"|"INTERNATIONAL" = "VN") {
+    return this.websiteCatalog.publicList(market);
   }
 
-  async getProduct(slug: string) {
-    return this.websiteCatalog.publicGet(slug, "VN");
+  async getProduct(slug: string, market: "VN"|"INTERNATIONAL" = "VN") {
+    return this.websiteCatalog.publicGet(slug, market);
   }
 
   private assertSecrets() {

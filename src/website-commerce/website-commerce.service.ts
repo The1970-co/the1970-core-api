@@ -267,6 +267,7 @@ export class WebsiteCommerceService {
 
   async createOrder(body: any, accountCustomerId?: string) {
     const market = String(body?.market || "VN").trim().toUpperCase();
+    if (String(body?.market || "VN").trim().toUpperCase() === "INTERNATIONAL") throw new BadRequestException("Use the dedicated US checkout.");
     if (!["VN", "INTERNATIONAL"].includes(market)) throw new BadRequestException("Thị trường không hợp lệ.");
     const cfg = await this.settings.get(market);
     if (!cfg.cartEnabled || !cfg.checkoutEnabled) {

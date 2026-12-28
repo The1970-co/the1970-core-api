@@ -4544,3 +4544,48 @@ model WorkScheduleAttendance {
   updatedAt   DateTime @updatedAt
   @@unique([weekStart, personId])
 }
+
+model UsMarketConfig {
+  id String @id
+  enabled Boolean @default(false)
+  branchId String @default("")
+  shippingCents Int @default(0)
+  policyConfirmed Boolean @default(false)
+  updatedAt DateTime @updatedAt
+}
+
+model UsMarketGrant {
+  staffId String @id
+  grantedBy String
+  createdAt DateTime @default(now())
+}
+
+model UsProductPrice {
+  productId String @id
+  cents Int
+  updatedAt DateTime @updatedAt
+}
+
+model UsOrder {
+  id String @id
+  tokenHash String @unique
+  branchId String
+  status String @default("PENDING")
+  items Json
+  address Json
+  subtotalCents Int
+  shippingCents Int
+  totalCents Int
+  merchantId String
+  paypalOrderId String? @unique
+  captureId String? @unique
+  feeCents Int?
+  netCents Int?
+  review String?
+  carrier String?
+  tracking String?
+  paidAt DateTime?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@index([status, createdAt])
+}

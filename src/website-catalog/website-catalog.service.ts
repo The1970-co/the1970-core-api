@@ -424,7 +424,8 @@ export class WebsiteCatalogService implements OnModuleInit, OnModuleDestroy {
 
   async publicList(market: "VN" | "INTERNATIONAL" = "VN") {
     await this.publishDue();
-    const branchId = this.text(process.env.STOREFRONT_VN_BRANCH_ID);
+    const usConfig = await this.prisma.usMarketConfig.findUnique({where:{id:"US"}});
+    const branchId = market === "INTERNATIONAL" ? usConfig?.branchId || "__NO_US_STOCK__" : this.text(process.env.STOREFRONT_VN_BRANCH_ID);
     const rows = await this.prisma.websiteProduct.findMany({
       where: {
         status: WebsitePublishStatus.PUBLISHED,
@@ -444,7 +445,7 @@ export class WebsiteCatalogService implements OnModuleInit, OnModuleDestroy {
               orderBy: { createdAt: "asc" },
               include: {
                 inventoryItems: {
-                  where: branchId ? { branchId } : undefined,
+                  where: branchId ? { branchId } : usConfig?.branchId ? {branchId:{not:usConfig.branchId}} : undefined,
                 },
               },
             },
@@ -453,8 +454,9 @@ export class WebsiteCatalogService implements OnModuleInit, OnModuleDestroy {
       },
     });
 
+    const usPrices = market === "INTERNATIONAL" ? new Map((await this.prisma.usProductPrice.findMany({where:{productId:{in:rows.map(r=>r.productId)}}})).map(p=>[p.productId,p.cents])) : new Map<string,number>();
     const modes = await this.colorDisplayModes(rows.map(row=>row.productId));
-    return rows.map((row) => {
+    return rows.filter(row=>market!=="INTERNATIONAL"||usPrices.has(row.productId)).map((row) => {
       const variants = row.product.variants.filter(v => !row.colorKey || this.colorKey(v.color) === row.colorKey);
       const displayColor = this.text(variants[0]?.color);
       return {
@@ -491,8 +493,9 @@ export class WebsiteCatalogService implements OnModuleInit, OnModuleDestroy {
           sku: v.sku,
           color: row.colorKey ? displayColor : v.color || "",
           size: v.size || "",
-          price: Number(v.price || 0),
-          compareAtPrice: Number(v.compareAtPrice || 0),
+          price: market === "INTERNATIONAL" ? (usPrices.get(row.productId)||0)/100 : Number(v.price || 0),
+          ...(market === "INTERNATIONAL" ? {priceUsd:(usPrices.get(row.productId)||0)/100} : {}),
+          compareAtPrice: market === "INTERNATIONAL" ? 0 : Number(v.compareAtPrice || 0),
           imageUrl: v.imageUrl,
           stock: v.inventoryItems.reduce(
             (sum, x) =>
