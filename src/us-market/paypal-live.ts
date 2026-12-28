@@ -6,9 +6,37 @@ export function cents(value: unknown): number {
   if (typeof value !== "string" || !/^\d{1,8}\.\d{2}$/.test(value)) return -1;
   return Number(value.replace(".", ""));
 }
-export function configured() {
-  return ["PAYPAL_LIVE_CLIENT_ID","PAYPAL_LIVE_CLIENT_SECRET","PAYPAL_LIVE_MERCHANT_ID","PAYPAL_LIVE_WEBHOOK_ID","PAYPAL_LIVE_STOREFRONT_SECRET"].every(k => !!process.env[k]?.trim()) &&
-    (process.env.PAYPAL_LIVE_STOREFRONT_SECRET?.length ?? 0) >= 32;
+const requiredVars = ["PAYPAL_LIVE_CLIENT_ID","PAYPAL_LIVE_CLIENT_SECRET","PAYPAL_LIVE_MERCHANT_ID","PAYPAL_LIVE_WEBHOOK_ID","PAYPAL_LIVE_STOREFRONT_SECRET"] as const;
+export function missingLiveVariables() {
+  return requiredVars.filter(k => !process.env[k]?.trim() || (k === "PAYPAL_LIVE_STOREFRONT_SECRET" && (process.env[k]?.length ?? 0) < 32));
+}
+export function configured() { return missingLiveVariables().length === 0; }
+export const requiredWebhookEvents = [
+  "CHECKOUT.ORDER.APPROVED", "PAYMENT.CAPTURE.COMPLETED", "PAYMENT.CAPTURE.PENDING",
+  "PAYMENT.CAPTURE.DENIED", "PAYMENT.CAPTURE.REFUNDED", "PAYMENT.CAPTURE.REVERSED",
+  "CUSTOMER.DISPUTE.CREATED", "CUSTOMER.DISPUTE.UPDATED", "CUSTOMER.DISPUTE.RESOLVED",
+];
+export async function checkLiveWebhook() {
+  const missingVariables = missingLiveVariables();
+  const result = {missingVariables, connectionOk:false, webhookFound:false, webhookUrl:"", webhookPathOk:false, missingEvents:[...requiredWebhookEvents]};
+  if (missingVariables.length) return result;
+  try {
+    const id = process.env.PAYPAL_LIVE_WEBHOOK_ID!;
+    const remote = await paypal("/v1/notifications/webhooks/" + encodeURIComponent(id));
+    result.connectionOk = true;
+    result.webhookFound = remote?.id === id;
+    if (!result.webhookFound) return result;
+    const names = Array.isArray(remote.event_types) ? remote.event_types.map((e:any)=>e?.name) : [];
+    result.missingEvents = names.includes("*") ? [] : requiredWebhookEvents.filter(e=>!names.includes(e));
+    try {
+      const url = new URL(remote.url);
+      if (url.protocol === "https:" && !url.username && !url.password) {
+        result.webhookUrl = url.origin + url.pathname;
+        result.webhookPathOk = url.pathname.endsWith("/us/checkout/webhook") && !url.search && !url.hash;
+      }
+    } catch {}
+  } catch {}
+  return result;
 }
 async function request(path: string, init: RequestInit) {
   try {

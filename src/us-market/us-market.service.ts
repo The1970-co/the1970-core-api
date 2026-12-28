@@ -2,14 +2,15 @@ import { Injectable, BadRequestException, ForbiddenException, ConflictException,
 import { PrismaService } from "../prisma/prisma.service";
 import { Prisma } from "@prisma/client";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
-import { configured, paypal, usd, verifyOrder } from "./paypal-live";
+import { checkLiveWebhook, missingLiveVariables, configured, paypal, usd, verifyOrder } from "./paypal-live";
 import { readUsAddress } from "../website-commerce/us-address";
 import { Cron } from "@nestjs/schedule";
 
 type Line={variantId:string;sku:string;name:string;qty:number;cents:number};
 const fail=(msg:string):never=>{throw new BadRequestException(msg)};
 const hash=(v:string)=>createHash("sha256").update(v).digest("hex");
-const owner=(u:any)=>Array.isArray(u?.roles)&&u.roles.includes("owner");
+const isManager=(roles:unknown[])=>roles.some(r=>["owner","admin"].includes(String(r||"").toLowerCase()));
+const canManage=(u:any)=>isManager([u?.role,...(Array.isArray(u?.roles)?u.roles:[])]);
 const amount=(v:unknown,min=0)=>typeof v==="number"&&Number.isInteger(v)&&v>=min&&v<=10000000?v:fail("Invalid USD cents");
 const str=(v:unknown,max=200)=>typeof v==="string"&&v.trim().length<=max?v.trim():fail("Invalid text");
 const colorKey=(v:unknown)=>"color:"+String(v||"").trim().normalize("NFC").toLowerCase();
@@ -20,18 +21,21 @@ export class UsMarketService {
   private async config(){return this.db.usMarketConfig.findUnique({where:{id:"US"}});}
   async access(u:any){
     if(!process.env.JWT_SECRET||process.env.JWT_SECRET==="dev-secret"||!u?.id)throw new ForbiddenException();
-    return {owner:owner(u),allowed:owner(u)||!!await this.db.usMarketGrant.findUnique({where:{staffId:u.id}})};
+    const manage=canManage(u);
+    // owner is a legacy UI capability alias; both global administrator roles have equal access.
+    return {canManage:manage,owner:manage,allowed:manage||!!await this.db.usMarketGrant.findUnique({where:{staffId:u.id}})};
   }
-  async permit(u:any,manage=false){const a=await this.access(u);if(manage?!a.owner:!a.allowed)throw new ForbiddenException();}
+  async permit(u:any,manage=false){const a=await this.access(u);if(manage?!a.canManage:!a.allowed)throw new ForbiddenException();}
   storefront(secret:unknown){
     const expected=process.env.PAYPAL_LIVE_STOREFRONT_SECRET||"";
     if(expected.length<32||typeof secret!=="string"||!timingSafeEqual(Buffer.from(hash(secret)),Buffer.from(hash(expected))))throw new ForbiddenException();
   }
   async settings(u:any){
     await this.permit(u,true);
-    const [config,branches,staff,grants]=await Promise.all([this.config(),this.db.branch.findMany({where:{isActive:true},select:{id:true,name:true}}), this.db.staffUser.findMany({where:{isActive:true},select:{id:true,name:true,code:true},orderBy:{name:"asc"}}),this.db.usMarketGrant.findMany()]);
-    return {config:config||{enabled:false,branchId:"",shippingCents:0,policyConfirmed:false},branches,staff,grants,credentialsReady:configured(),liveEnvironment:process.env.PAYPAL_LIVE_ENABLED==="true"};
+    const [config,branches,staff,grants]=await Promise.all([this.config(),this.db.branch.findMany({where:{isActive:true},select:{id:true,name:true}}), this.db.staffUser.findMany({where:{isActive:true},select:{id:true,name:true,code:true,role:true,roles:{select:{roleCode:true}}},orderBy:{name:"asc"}}),this.db.usMarketGrant.findMany()]);
+    return {config:config||{enabled:false,branchId:"",shippingCents:0,policyConfirmed:false},branches,staff:staff.filter(s=>!isManager([s.role,...s.roles.map(r=>r.roleCode)])).map(({id,name,code})=>({id,name,code})),grants,credentialsReady:configured(),missingVariables:missingLiveVariables(),liveEnvironment:process.env.PAYPAL_LIVE_ENABLED==="true"};
   }
+  async paypalCheck(u:any){await this.permit(u,true);return checkLiveWebhook();}
   async save(u:any,b:any){
     await this.permit(u,true);
     const branchId=str(b?.branchId,100),shippingCents=amount(b?.shippingCents),enabled=b?.enabled===true,policyConfirmed=b?.policyConfirmed===true;
@@ -50,7 +54,9 @@ export class UsMarketService {
   async grant(u:any,b:any){
     await this.permit(u,true);
     const staffId=str(b?.staffId,100);
-    if(!await this.db.staffUser.findFirst({where:{id:staffId,isActive:true}}))fail("Staff not found");
+    const staff=await this.db.staffUser.findFirst({where:{id:staffId,isActive:true},select:{role:true,roles:{select:{roleCode:true}}}});
+    if(!staff)throw new NotFoundException("Staff not found");
+    if(isManager([staff.role,...staff.roles.map(r=>r.roleCode)]))throw new BadRequestException("Owner/Admin already have full US management access.");
     if(b?.allowed===true)await this.db.usMarketGrant.upsert({where:{staffId},create:{staffId,grantedBy:u.id},update:{grantedBy:u.id}});
     else await this.db.usMarketGrant.deleteMany({where:{staffId}});
     return {ok:true};
